@@ -93,6 +93,14 @@ Key `userConfig` fields:
   - **时间轴** — 可视化歌词时间轴编辑器（详见下方「Lyrics Timeline」节）。
 - 已在在线模式（`useOnlineLyrics`）时**更换歌词源会自动重新应用**到左侧文本与时间轴（`watch(onlineLyricsIndex)` 拉取成功后触发；逐字源无 yrc 时仅警告）。
 
+**工作台会话状态（`fromData.lyricsWorkshop`）**：
+
+- 草稿按字幕来源 id 分桶（`drafts`，空来源为 `"empty"`），工作台关闭/重开、甚至步骤切换（组件卸载重建）后都会恢复：`openWorkshop` 有草稿走 `restoreWorkshopDraft`，否则 `initWorkshop` 新建；`handleOk`/`handleCancel`/`onBeforeUnmount` 调 `captureWorkshopDraft`。
+- `result` 保存最近一次「确定」的导出结果（含 `enhancedLrc`/`useEnhancedLyrics`），`next()` 以它为准；主面板据此显示「已应用在线歌词」卡片/提示。修改字幕选择或跳过会 `clearWorkshopResult`，同时清掉逐字导出态，防止残留 `enhancedLrc` 被 audio.vue 误用。
+- **无 AI 字幕**：默认 `noSubtitle=true`（自动跳过嵌入）；若用户在工作台选定在线歌词并确定，则保留结果、不再提示「没有字幕」。`selectedSourceId`/`skipped` 一并持久化。
+- 兜底仍是主窗口生命周期：`fromData.reset()`（新下载窗口/切换视频）会清空 `lyricsWorkshop`。工作台已长期稳定，不要再恢复「关闭即重置」。
+- 恢复草稿时 `suppressWorkshopRestore` 抑制 `formatKey`/`lyricsType`/`onlineLyricsIndex` 三个 watcher（`loadedOnlineLyricsIndex` 记录已加载候选），避免 pristine 重建右框吞掉手动编辑与字条微调；`_editBody` 写入前照例 `markInternalEditBodyWrite()`。
+
 **Smart Correction** (`src/utils/lyricsCorrector.ts`):
 
 - `correctLyrics(aiBody, onlineText)` — character-level diff correction.
@@ -142,9 +150,9 @@ Key `userConfig` fields:
 - **不支持插删块**：N 行文本 ↔ N 时间戳是 `next()`/`handleOk` 硬不变式，ai 模式还被 `body` zip 锁死。**合并歌词工作流** = 把块拖到极短 + 左面板把文本挪进前/后一句 + **保留空行**（行数不变）。空行渲染：预览上下句跳过、当前句显示「（空行）」，时间轴块为细线标记。
 - **渲染要点**：歌词块**不设 padding、不设最小宽度**（border-box 下 `width:0` 会被 padding+border 撑到 ~18px 压进下一句）；可见窗口行过滤；等时间戳合法、按序存储。
 - **播放指针**（界面对播放头的统一称呼）：`displayTimeMs` 非响应式、rAF 循环仅在播放中运行，每帧只直写 `transform`/状态栏文本（内容未变不写 DOM），活跃行二分查找跨句才更新；三个拖拽态（块拖/平移/滚动条）共享一对 document 监听 + rAF 分支。**禁止展开原生 MouseEvent**（clip.vue 曾因此丢 `clientX`）。
-- **数据流**：`getTimelineLines()` 按三模式物化（online/ai-corrected 读 `_lyricsBody`，纯 ai 为 `body.from × _editBody` zip；**online 的右框兜底解析需 `useOnlineLyrics` 为真**——无 AI 字幕时 `editLyrics` 默认进 online 模式且自动搜索会填充候选框，无条件解析会让时间轴显示从未应用过的在线歌词）→ `onTimelineCommit` 行数守恒校验、**ai → ai-corrected 双 ref 提升**（否则 `next()` 只读 `body[].from` 会静默丢编辑）。编辑侧一律**源视频时间**（clip/speed 前），导出时才由 `processLyrics` 换算。
+- **数据流**：`getTimelineLines()` 按三模式物化（online/ai-corrected 读 `_lyricsBody`，纯 ai 为 `body.from × _editBody` zip；**online 的右框兜底解析需 `useOnlineLyrics` 为真**——无 AI 字幕时 `initWorkshop` 默认进 online 模式且自动搜索会填充候选框，无条件解析会让时间轴显示从未应用过的在线歌词）→ `onTimelineCommit` 行数守恒校验、**ai → ai-corrected 双 ref 提升**（否则 `next()` 只读 `body[].from` 会静默丢编辑）。编辑侧一律**源视频时间**（clip/speed 前），导出时才由 `processLyrics` 换算。
 - **溢出检查**：整体偏移钳制**统一位移量**到 `[-首句, max(0, 时长-末句)]`（逐行 clamp 会让边界行堆叠破坏行距），被钳制时 info 提示实际生效值。**上界必须地板到 0**：歌词超出视频时长时（在线整首 vs 短片段）裸的 `时长-末句` 为负，`Math.min` 会把正向请求钳成负 delta（info 显示异常负数并整表倒退）且绕过 `deltaMs===0` 的边界拒绝——地板后区间恒非空、钳制与请求同号，超长歌词只回收不右移；时长未知（`durationMs=0`）时上界为 `MAX`（右边界缺失，由 `loadedmetadata`/`durationchange` 监听补写时长）。字条微调按行内词邻接 + `[行start, 下一行start|时长]` 钳制。原「开始时间」输入及其 `handleOk` 时长校验已删除。
-- **同步 watcher（`_editBody → _lyricsBody` 单向）**：非 online、行数一致才回写文本（时间戳不动）。同一 watcher 负责**文本编辑激活撤销**：非抑制、非 online 的净变更拍「编辑前」基线（有表用表、无表用编辑前 zip，oldBody 为敲键前值）并置 `timelineDirty`；程序性写入（`editLyrics`/`undoReplace`/智能纠错/`resetTimelineEdits`）必须先 `markInternalEditBodyWrite()`（suppress + nextTick 复位），否则重开工作台撤销就亮。
+- **同步 watcher（`_editBody → _lyricsBody` 单向）**：非 online、行数一致才回写文本（时间戳不动）。同一 watcher 负责**文本编辑激活撤销**：非抑制、非 online 的净变更拍「编辑前」基线（有表用表、无表用编辑前 zip，oldBody 为敲键前值）并置 `timelineDirty`；程序性写入（`initWorkshop`/`restoreWorkshopDraft`/`undoReplace`/智能纠错/`resetTimelineEdits`）必须先 `markInternalEditBodyWrite()`（suppress + nextTick 复位），否则重开工作台撤销就亮。
 - **撤销（`resetTimelineEdits`）**：三方基线快照 `_lyricsBody` + `enhancedLrc` + `_editBody`（在 dirty false→true 的全部入口同刻捕获），一键整体回滚；空基线防御、恢复后按钮须熄灭（不自激活）。
 - **⚠️ `smartCorrected` 必须独立于 `lyricsMode`**：时间轴编辑会把 `ai` 提升为 `ai-corrected`（路由需要），再用 `lyricsMode === 'ai-corrected'` 判断智能纠错会误显示「已纠错」、误入取消分支清空 `_lyricsBody`。
 - **online 模式边界**：文本权威在右侧编辑框，左面板文本不参与同步/激活/导出（`handleOk` 以右侧 parse 为准）。无 AI 字幕时「使用在线歌词」仍可取消（`undoReplaceLyrics` 不再被空 `originalAiText` 守卫拦截），但模式必须保持 `online`——回 `ai` 会让空 body 被行数校验卡死 `next()`。

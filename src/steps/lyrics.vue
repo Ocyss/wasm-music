@@ -1,13 +1,21 @@
 <script lang="ts" setup>
 import { fromData, Lyrics, userConfig } from "@/data";
-import type { WordLyrics, WordTiming } from "@/data";
+import type {
+  LyricsMode,
+  LyricsType,
+  LyricsWorkshopDraft,
+  LyricsWorkshopState,
+  WordLyrics,
+  WordTiming,
+} from "@/data";
 import {
   parseEnhancedLrc,
   parseYrc,
   shiftTimestampsInLine,
   wordLyricsToEnhancedLrc,
 } from "@/utils/yrcParser";
-import { onMounted, ref, computed, reactive } from "vue";
+import { onMounted, onBeforeUnmount, ref, computed, reactive } from "vue";
+import { clone } from "@/utils/deepmerge";
 import { request } from "@/utils/requests";
 import Btn from "@/components/btn.vue";
 import UiCheckbox from "@/components/UiCheckbox.vue";
@@ -59,9 +67,117 @@ const subtitle = ref<string[]>([]);
 const subtitleEdit = ref<SubTitle | null>(null);
 const subtitleEditMode = ref<LyricsMode>("ai");
 
+/** 当前工作台草稿对应的来源 id（"empty" 表示无 AI 字幕） */
+const currentSourceId = ref("");
+
 const lyricsRecord = {
   label: undefined as string | undefined,
 };
+
+/**
+ * 工作台会话状态：存放在 fromData 中，随主窗口生命周期重置。
+ * 工作台开关、步骤切换（组件卸载/重建）都不会丢失编辑状态。
+ */
+function ensureWorkshopState(): LyricsWorkshopState {
+  if (!fromData.lyricsWorkshop) {
+    fromData.lyricsWorkshop = {
+      selectedSourceId: null,
+      skipped: false,
+      drafts: {},
+      result: null,
+    };
+  }
+  return fromData.lyricsWorkshop;
+}
+
+/** 持久化字幕选择/跳过状态，供步骤重建后恢复 */
+function persistSelection() {
+  const state = ensureWorkshopState();
+  const selected = subtitle.value[0];
+  if (selected) {
+    state.selectedSourceId = selected;
+  } else if (noSubtitle.value) {
+    // 只有用户明确跳过后才记住“空选择”；加载中的空选择保留原值，
+    // 下次进入仍按默认规则选中第一条，避免快速切步骤后无人选中字幕
+    state.selectedSourceId = "empty";
+  }
+  state.skipped = noSubtitle.value;
+}
+
+/** 最近一次工作台确认结果 */
+const appliedResult = computed(() => fromData.lyricsWorkshop?.result ?? null);
+
+/** 已确认结果是否含有可导出的歌词 */
+const hasAppliedLyrics = computed(() => {
+  const data = subtitleEdit.value?.data;
+  if (!data) return false;
+  return (data._lyricsBody?.length ?? 0) > 0 || data.body.length > 0;
+});
+
+/** 已确认结果的预览文本（去掉逐字标签），用于主面板卡片 */
+const appliedLyricsText = computed(() => {
+  const data = subtitleEdit.value?.data;
+  if (!data) return "";
+  const source = data._lyricsBody?.length
+    ? data._lyricsBody.map(([, text]) => text).join("\n")
+    : (data._editBody ?? "");
+  return source.replace(/<\d{1,3}:\d{2}\.\d{3}>/g, "");
+});
+
+const appliedLyricsLineCount = computed(() => {
+  const data = subtitleEdit.value?.data;
+  if (!data) return 0;
+  return (
+    data._lyricsBody?.length ?? (data._editBody ?? "").split("\n").filter((line) => line).length
+  );
+});
+
+/** 清除工作台确认结果（改动字幕选择/跳过时调用），同步清掉逐字歌词导出态 */
+function clearWorkshopResult() {
+  if (fromData.lyricsWorkshop) fromData.lyricsWorkshop.result = null;
+  subtitleEdit.value = null;
+  subtitleEditMode.value = "ai";
+  fromData.lyricsData = null;
+  fromData.enhancedLrc = "";
+  fromData.useEnhancedLyrics = false;
+}
+
+/** 从主窗口会话状态恢复上一次确认结果（步骤切换/重新进入歌词步骤时） */
+function restoreWorkshopResult() {
+  const result = fromData.lyricsWorkshop?.result;
+  if (!result) return;
+  subtitleEdit.value = clone(result.data) as SubTitle;
+  subtitleEditMode.value = result.mode;
+  lyricsRecord.label = result.label;
+  noSubtitle.value = false;
+  fromData.enhancedLrc = result.enhancedLrc;
+  fromData.useEnhancedLyrics = result.useEnhancedLyrics;
+}
+
+/** 用已确认结果同步导出态：取消工作台/组件卸载时，未确认的草稿不得影响导出 */
+function restoreExportStateFromResult() {
+  const result = fromData.lyricsWorkshop?.result;
+  fromData.enhancedLrc = result?.enhancedLrc ?? "";
+  fromData.useEnhancedLyrics = result?.useEnhancedLyrics ?? false;
+}
+
+/** 恢复字幕选择（无保存记录时沿用旧行为：默认选中第一个） */
+function applySavedSelection(list: SubTitle[]) {
+  const savedId = fromData.lyricsWorkshop?.selectedSourceId;
+  const saved =
+    savedId && savedId !== "empty" ? list.find((item) => item.id_str === savedId) : undefined;
+  if (saved) {
+    subtitle.value = [saved.id_str];
+    lyricsRecord.label = saved.lan_doc;
+  } else if (savedId === "empty") {
+    subtitle.value = [];
+    lyricsRecord.label = undefined;
+  } else if (list.length > 0) {
+    subtitle.value = [list[0].id_str];
+    lyricsRecord.label = list[0].lan_doc;
+  }
+  persistSelection();
+}
 
 function toggleSubtitle(id: string) {
   const index = subtitle.value.indexOf(id);
@@ -70,12 +186,15 @@ function toggleSubtitle(id: string) {
     fromData.lyricsData = null;
     lyricsRecord.label = undefined;
     noSubtitle.value = true;
+    clearWorkshopResult();
   } else {
     subtitle.value = [id];
     const s = subtitles.value.find((item) => item.id_str === id);
     lyricsRecord.label = s?.lan_doc;
     noSubtitle.value = false;
+    clearWorkshopResult();
   }
+  persistSelection();
 }
 
 const onChange = (v: (string | number | boolean)[]) => {
@@ -85,18 +204,23 @@ const onChange = (v: (string | number | boolean)[]) => {
     const s = subtitles.value.find((item) => item.id_str === val.toString());
     lyricsRecord.label = s?.lan_doc;
     noSubtitle.value = false;
+    clearWorkshopResult();
   } else {
     fromData.lyricsData = null;
     subtitle.value = [];
     lyricsRecord.label = undefined;
     noSubtitle.value = true;
+    clearWorkshopResult();
   }
+  persistSelection();
 };
 
 const error = ref("");
 
 function skipLyrics() {
   noSubtitle.value = true;
+  clearWorkshopResult();
+  persistSelection();
   next();
 }
 
@@ -144,10 +268,18 @@ function next() {
 onMounted(() => {
   if (!fromData.videoData) return;
 
+  // 恢复主窗口会话内的工作台结果与跳过状态（步骤切换后重建组件时）
+  restoreWorkshopResult();
+  if (!fromData.lyricsWorkshop?.result && fromData.lyricsWorkshop?.skipped) {
+    noSubtitle.value = true;
+  }
+
   // 缓存命中：playerData 已存在（含已解析的字幕），直接恢复本地状态
   if (fromData.playerData?.subtitle?.subtitles?.length) {
     const cached = fromData.playerData.subtitle.subtitles;
     subtitles.value = cached;
+    error.value = "";
+    applySavedSelection(cached);
     // 阻止 UiSpin 显示加载状态
     return;
   }
@@ -177,8 +309,12 @@ onMounted(() => {
         fromData.playerData.subtitle || ({ subtitles: [] } as unknown as PlayerData["subtitle"]);
       fromData.playerData.subtitle.subtitles = fromData.playerData.subtitle.subtitles || [];
       if (fromData.playerData.subtitle.subtitles.length === 0) {
-        error.value = "当前视频没有字幕";
-        noSubtitle.value = true;
+        // 没有 AI 字幕：默认跳过嵌入；若用户已通过工作台选定在线歌词，则保留结果
+        if (!subtitleEdit.value?.data) {
+          error.value = "当前视频没有字幕";
+          noSubtitle.value = true;
+        }
+        persistSelection();
         if (fromData.usedefaultconfig) emits("next");
         return;
       }
@@ -204,9 +340,7 @@ onMounted(() => {
 
           emits("next");
         } else {
-          const val = _subtitles[0].id_str;
-          subtitle.value = [val];
-          lyricsRecord.label = _subtitles[0].lan_doc;
+          applySavedSelection(_subtitles);
         }
       }
       logger.info("[lyrics] 字幕数据加载完成:", { count: _subtitles.length });
@@ -239,7 +373,6 @@ watch(visible, (v) => {
 
 const editLyricsData = ref<SubTitle | null>(null);
 
-type LyricsMode = "ai" | "ai-corrected" | "online";
 const lyricsMode = ref<LyricsMode>("ai");
 /**
  * 是否真正执行过「智能纠错」。
@@ -253,10 +386,21 @@ const originalAiText = ref("");
 const onlineLyrics = ref<string>("");
 /** 在线 YRC 逐字歌词原始文本 */
 const onlineYrc = ref<string>("");
+/**
+ * 已加载的在线歌词候选 id：恢复工作台草稿时用它跳过重复请求，
+ * 避免 watcher 用 pristine 源重建右框、吞掉手动编辑与字条微调。
+ */
+const loadedOnlineLyricsIndex = ref("");
+
+/**
+ * 恢复工作台草稿期间抑制格式化/换源 watcher。
+ * 草稿里已经保存了格式化后的右框文本，重建会丢掉手动编辑与字条微调。
+ */
+let suppressWorkshopRestore = false;
 
 /** 当前激活的 tab */
 const activeTab = ref("1");
-/** tab4 时间轴页是否临时显示左侧歌词文本面板（会话内持久，不跨会话存储） */
+/** tab4 时间轴页是否临时显示左侧歌词文本面板（随工作台草稿持久） */
 const showTimelineText = ref(false);
 
 /** 是否显示 OpenAI 设置面板 */
@@ -265,7 +409,7 @@ const showOpenAISettings = ref(false);
 /** 是否使用在线歌词 */
 const useOnlineLyrics = ref(false);
 /** 歌词类型：normal=普通LRC, enhanced=逐字Enhanced LRC */
-const lyricsType = ref<"normal" | "enhanced">("normal");
+const lyricsType = ref<LyricsType>("normal");
 /** 缓存普通 LRC 格式的在线歌词，用于切换回普通格式时恢复 */
 const cachedNormalLyrics = ref("");
 
@@ -309,6 +453,7 @@ function toggleUseOnlineLyrics() {
 watch(lyricsType, (newType) => {
   if (!onlineLyrics.value) return;
   if (isReplacingLyrics) return;
+  if (suppressWorkshopRestore) return;
 
   if (newType === "enhanced") {
     if (!onlineYrc.value) return;
@@ -871,7 +1016,10 @@ const formatKey = computed(
   () =>
     `${lyricsBodySwitch.timeAxis}-${lyricsBodySwitch.blankChar}-${lyricsBodySwitch.metaInfo}-${lyricsBodySwitch.stripMeta}-${lyricsBodySwitch.stripMetaPlain}`,
 );
-watch(formatKey, () => applyFormatting());
+watch(formatKey, () => {
+  if (suppressWorkshopRestore) return;
+  applyFormatting();
+});
 
 const aiRewriteLoading = ref(false);
 const aiRewriteContent = ref("");
@@ -977,9 +1125,11 @@ const onlineLyricsOptions = ref<SelectOptionGroup[]>([]);
 
 const onlineLyricsIndex = ref<string>("");
 
-watch(onlineLyricsIndex, async (value) => {
-  if (!value) return;
-
+/**
+ * 加载选中候选的歌词详情并应用到右框（含「已使用在线歌词」时的自动重应用）。
+ * 单独抽出以便恢复草稿时按「已加载候选」判定是否需要补请求。
+ */
+async function loadOnlineLyricsDetail(value: string) {
   const [label] = value.split(".");
   const api = onlineLyricsApis.find((item) => item.label === label);
   const songId = lyricsIdMap.value[value];
@@ -1002,6 +1152,7 @@ watch(onlineLyricsIndex, async (value) => {
     });
     onlineLyrics.value = lrc;
     onlineYrc.value = yrc;
+    loadedOnlineLyricsIndex.value = value;
     // WYSIWYG：初始化缓存并应用当前格式化选项
     cachedNormalLyrics.value = lrc;
     applyFormatting();
@@ -1033,6 +1184,14 @@ watch(onlineLyricsIndex, async (value) => {
   } finally {
     if (onlineLyricsIndex.value === value) onlineLyricsLoading2.value = false;
   }
+}
+
+watch(onlineLyricsIndex, (value) => {
+  if (!value) return;
+  // 恢复草稿时草稿已含解析好的在线歌词，无需重新请求/重建右框
+  if (suppressWorkshopRestore) return;
+  if (value === loadedOnlineLyricsIndex.value) return;
+  void loadOnlineLyricsDetail(value);
 });
 
 /** 缓存原始歌词，用于撤销替换 */
@@ -1069,6 +1228,9 @@ function replaceWithOnlineLyrics() {
 
     editLyricsData.value.data._lyricsBody = parsedLyrics;
     editLyricsData.value.data._editBody = parsedLyrics.map(([, text]) => text).join("\n");
+    // 普通歌词应用后必须清掉逐字导出态，否则 handleOk/audio 会继续使用旧的 enhancedLrc
+    fromData.enhancedLrc = "";
+    fromData.useEnhancedLyrics = false;
     // 整表重建时间轴基线：清除时间轴编辑记账
     timelineDirty.value = false;
     smartCorrected.value = false;
@@ -1181,6 +1343,8 @@ function smartCorrectLyrics() {
     lyricsMode.value = "ai";
     subtitleEditMode.value = "ai";
     originalEditBody.value = "";
+    fromData.enhancedLrc = "";
+    fromData.useEnhancedLyrics = false;
     Message.success("已取消智能纠错");
     return;
   }
@@ -1213,6 +1377,9 @@ function smartCorrectLyrics() {
   lyricsMode.value = "ai-corrected";
   subtitleEditMode.value = "ai-corrected";
   useOnlineLyrics.value = false;
+  // 纠错使用 AI 时间轴，清掉可能残留的逐字导出态
+  fromData.enhancedLrc = "";
+  fromData.useEnhancedLyrics = false;
   Message.success("智能纠错完成，共替换 " + diffCount + " 个字符");
 }
 
@@ -1310,14 +1477,40 @@ function handleOk() {
     }
   }
 
+  // 导出结果：仅逐字在线歌词保留 enhanced 导出态，其余模式一律回归行级 LRC
+  if (!(lyricsMode.value === "online" && fromData.useEnhancedLyrics)) {
+    fromData.enhancedLrc = "";
+    fromData.useEnhancedLyrics = false;
+  }
+
   subtitleEditMode.value = lyricsMode.value;
   subtitleEdit.value = JSON.parse(JSON.stringify(editLyricsData.value));
   // 工作台确认后有歌词数据，重置 noSubtitle 以便 next() 正常嵌入
   noSubtitle.value = false;
-  visible.value = false;
-}
 
-function handleCancel() {
+  // 持久化确认结果：跨工作台开关与步骤切换后仍能撤销/继续编辑
+  const state = ensureWorkshopState();
+  const sourceId = currentSourceId.value || subtitle.value[0] || "empty";
+  const label =
+    lyricsMode.value === "online"
+      ? "在线歌词"
+      : (lyricsRecord.label ?? subtitleEdit.value?.lan_doc ?? "歌词");
+  lyricsRecord.label = label;
+  if (subtitleEdit.value?.data) {
+    const applied = clone(subtitleEdit.value);
+    state.result = {
+      sourceId,
+      mode: lyricsMode.value,
+      label,
+      data: applied,
+      enhancedLrc: fromData.enhancedLrc,
+      useEnhancedLyrics: fromData.useEnhancedLyrics,
+    };
+  }
+  state.selectedSourceId = sourceId;
+  state.skipped = false;
+  captureWorkshopDraft();
+  error.value = "";
   visible.value = false;
 }
 
@@ -1430,6 +1623,7 @@ async function searchOnlineLyrics() {
   onlineLyricsLoading.value = true;
   onlineLyricsOptions.value = [];
   onlineLyricsIndex.value = "";
+  loadedOnlineLyricsIndex.value = "";
   onlineLyrics.value = "";
   editableOnlineLyrics.value = "";
   lyricsIdMap.value = {};
@@ -1467,7 +1661,98 @@ async function searchOnlineLyrics() {
   }
 }
 
-function editLyrics(item: SubTitle) {
+/** 把当前工作台状态写入 fromData 会话缓存（关闭工作台/组件卸载时调用） */
+function captureWorkshopDraft() {
+  if (!currentSourceId.value) return;
+  const state = ensureWorkshopState();
+  state.drafts[currentSourceId.value] = {
+    sourceId: currentSourceId.value,
+    editData: clone(editLyricsData.value),
+    mode: lyricsMode.value,
+    smartCorrected: smartCorrected.value,
+    originalAiBody: clone(originalAiBody.value),
+    originalAiText: originalAiText.value,
+    originalEditBody: originalEditBody.value,
+    useOnlineLyrics: useOnlineLyrics.value,
+    lyricsType: lyricsType.value,
+    onlineLyrics: onlineLyrics.value,
+    onlineYrc: onlineYrc.value,
+    cachedNormalLyrics: cachedNormalLyrics.value,
+    editableOnlineLyrics: editableOnlineLyrics.value,
+    onlineSearch: onlineSearch.value,
+    onlineLyricsIndex: onlineLyricsIndex.value,
+    loadedOnlineLyricsIndex: loadedOnlineLyricsIndex.value,
+    onlineLyricsOptions: clone(onlineLyricsOptions.value),
+    lyricsIdMap: { ...lyricsIdMap.value },
+    timelineDirty: timelineDirty.value,
+    timelineBaseline: clone(timelineBaseline.value),
+    timelineBaselineEnhanced: timelineBaselineEnhanced.value,
+    timelineBaselineEditBody: timelineBaselineEditBody.value,
+    enhancedLrc: fromData.enhancedLrc,
+    useEnhancedLyrics: fromData.useEnhancedLyrics,
+    activeTab: activeTab.value,
+    showTimelineText: showTimelineText.value,
+    onlineLyricsViewMode: onlineLyricsViewMode.value,
+    aiRewritePrompt: aiRewritePrompt.value,
+    aiRewriteContent: aiRewriteContent.value,
+    bodySwitch: { ...lyricsBodySwitch },
+  };
+}
+
+/** 恢复工作台草稿（工作台重新打开或步骤切换回来后） */
+function restoreWorkshopDraft(draft: LyricsWorkshopDraft) {
+  suppressWorkshopRestore = true;
+  // 程序性写入 _editBody：不参与“文本编辑→激活撤销”
+  markInternalEditBodyWrite();
+
+  currentSourceId.value = draft.sourceId;
+  editLyricsData.value = clone(draft.editData) as SubTitle | null;
+  lyricsMode.value = draft.mode;
+  smartCorrected.value = draft.smartCorrected;
+  originalAiBody.value = clone(draft.originalAiBody);
+  originalAiText.value = draft.originalAiText;
+  originalEditBody.value = draft.originalEditBody;
+  useOnlineLyrics.value = draft.useOnlineLyrics;
+  lyricsType.value = draft.lyricsType;
+  onlineLyrics.value = draft.onlineLyrics;
+  onlineYrc.value = draft.onlineYrc;
+  cachedNormalLyrics.value = draft.cachedNormalLyrics;
+  editableOnlineLyrics.value = draft.editableOnlineLyrics;
+  onlineSearch.value = draft.onlineSearch;
+  onlineLyricsIndex.value = draft.onlineLyricsIndex;
+  loadedOnlineLyricsIndex.value = draft.loadedOnlineLyricsIndex;
+  onlineLyricsOptions.value = clone(draft.onlineLyricsOptions);
+  lyricsIdMap.value = { ...draft.lyricsIdMap };
+  timelineDirty.value = draft.timelineDirty;
+  timelineBaseline.value = clone(draft.timelineBaseline);
+  timelineBaselineEnhanced.value = draft.timelineBaselineEnhanced;
+  timelineBaselineEditBody.value = draft.timelineBaselineEditBody;
+  fromData.enhancedLrc = draft.enhancedLrc;
+  fromData.useEnhancedLyrics = draft.useEnhancedLyrics;
+  activeTab.value = draft.activeTab;
+  showTimelineText.value = draft.showTimelineText;
+  onlineLyricsViewMode.value = draft.onlineLyricsViewMode;
+  aiRewritePrompt.value = draft.aiRewritePrompt;
+  aiRewriteContent.value = draft.aiRewriteContent;
+  Object.assign(lyricsBodySwitch, draft.bodySwitch);
+
+  // 关闭时详情请求尚未完成：恢复后补一次请求（watcher 已被抑制，不会自动触发）
+  const pendingIndex =
+    draft.onlineLyricsIndex && draft.onlineLyricsIndex !== draft.loadedOnlineLyricsIndex
+      ? draft.onlineLyricsIndex
+      : "";
+
+  // watcher 在下一轮 flush 触发，nextTick 后再解除抑制
+  nextTick(() => {
+    suppressWorkshopRestore = false;
+    if (pendingIndex) void loadOnlineLyricsDetail(pendingIndex);
+  });
+}
+
+function initWorkshop(item: SubTitle) {
+  currentSourceId.value = item.id_str || "empty";
+  // 程序性写入：重开工作台不参与“文本编辑→激活撤销”
+  markInternalEditBodyWrite();
   editLyricsData.value = JSON.parse(JSON.stringify(item)) as Subtitle2;
   if (editLyricsData.value.data) {
     originalAiBody.value = editLyricsData.value.data.body.map((item) => ({ ...item }));
@@ -1481,14 +1766,17 @@ function editLyrics(item: SubTitle) {
     originalEditBody.value = "";
     useOnlineLyrics.value = false;
     timelineDirty.value = false;
+    timelineBaseline.value = null;
+    timelineBaselineEnhanced.value = null;
+    timelineBaselineEditBody.value = null;
     smartCorrected.value = false;
-    lyricsType.value = fromData.useEnhancedLyrics ? "enhanced" : "normal";
+    // 新来源从普通歌词开始；逐字格式只跟随该来源自己的草稿恢复
+    lyricsType.value = "normal";
+    aiRewriteContent.value = "";
     // 将 ♪ 复选框默认设为勾选（预览时显示 ♪）
     lyricsBodySwitch.note = false;
 
     const aiText = originalAiText.value;
-    // 程序性写入：重开工作台不参与“文本编辑→激活撤销”
-    markInternalEditBodyWrite();
     if (
       fromData.clipRanges &&
       fromData.clipRanges.length > 0 &&
@@ -1502,9 +1790,9 @@ function editLyrics(item: SubTitle) {
     }
   }
   onlineSearch.value = fromData.data?.music_title || "";
+  loadedOnlineLyricsIndex.value = "";
 
   searchOnlineLyrics();
-  visible.value = true;
 }
 
 /**
@@ -1539,24 +1827,39 @@ function createEmptySubtitle(): Subtitle2 {
 
 /**
  * 打开歌词工作台（常驻按钮调用）
+ * 同一来源再次打开时恢复上次关闭时的草稿，不再重置为 AI 初始状态。
  * @param item - 可选的字幕项，如果未提供则根据当前选中的字幕自动匹配，未选则为空
  */
 function openWorkshop(item?: SubTitle) {
-  if (item) {
-    editLyrics(item);
-  } else if (subtitle.value.length > 0) {
-    // 有选中的字幕：查找对应字幕项
-    const selected = subtitles.value.find((s) => s.id_str === subtitle.value[0]);
-    if (selected) {
-      editLyrics(selected);
-    } else {
-      editLyrics(createEmptySubtitle());
-    }
+  const source =
+    item ??
+    (subtitle.value.length > 0
+      ? (subtitles.value.find((s) => s.id_str === subtitle.value[0]) ?? createEmptySubtitle())
+      : createEmptySubtitle());
+  const sourceId = source.id_str || "empty";
+  const draft = fromData.lyricsWorkshop?.drafts?.[sourceId];
+  if (draft) {
+    restoreWorkshopDraft(draft);
   } else {
-    // 未选中字幕或视频没有字幕：使用空字幕
-    editLyrics(createEmptySubtitle());
+    initWorkshop(source);
   }
+  visible.value = true;
 }
+
+function handleCancel() {
+  captureWorkshopDraft();
+  // 未确认的草稿不改变导出态
+  restoreExportStateFromResult();
+  visible.value = false;
+}
+
+onBeforeUnmount(() => {
+  // 步骤切换/主窗口关闭：保存草稿与选择，供下次进入恢复
+  captureWorkshopDraft();
+  persistSelection();
+  restoreExportStateFromResult();
+  document.documentElement.classList.remove("hide-floating-buttons");
+});
 </script>
 
 <template>
@@ -1577,10 +1880,10 @@ function openWorkshop(item?: SubTitle) {
             </UiButton>
           </div>
           <UiResult
-            v-if="error"
+            v-if="error && !hasAppliedLyrics"
             status="error"
             :title="error"
-            subtitle="请查看视频是否有字幕,包括AI字幕,如果没有,请跳过"
+            subtitle="请查看视频是否有字幕,包括AI字幕,如果没有,请跳过；也可以进入歌词工作台选用在线歌词"
           >
             <template #extra>
               <div style="display: flex; gap: 8px">
@@ -1589,6 +1892,16 @@ function openWorkshop(item?: SubTitle) {
             </template>
           </UiResult>
           <div class="lyrics-list-scroll" v-else>
+            <UiAlert
+              v-if="appliedResult && (appliedResult.mode !== 'ai' || !subtitles.length)"
+              type="success"
+              style="margin-bottom: 12px"
+            >
+              已应用{{ appliedResult.mode === "online" ? "在线歌词" : "歌词工作台结果" }}（{{
+                appliedLyricsLineCount
+              }}
+              行），「下一步」将嵌入该歌词；进入歌词工作台可继续调整，或撤销回 AI 字幕。
+            </UiAlert>
             <div class="lyrics-list">
               <div v-for="item in subtitles" :key="item.id">
                 <div
@@ -1609,14 +1922,36 @@ function openWorkshop(item?: SubTitle) {
                         subtitleEdit &&
                         subtitleEdit.data &&
                         item.id_str === subtitleEdit.id_str &&
-                        lyricsBodyContent
-                          ? lyricsBodyContent
+                        appliedLyricsText
+                          ? appliedLyricsText
                           : item.data.body.map((item) => item.content).join("\n")
                       }}
                     </div>
                   </div>
                 </div>
               </div>
+              <!-- 无 AI 字幕但已通过工作台选定在线歌词：以虚拟卡片展示 -->
+              <div
+                v-if="!subtitles.length && appliedResult"
+                class="lyrics-card lyrics-card-checked"
+                @click="openWorkshop()"
+              >
+                <div class="lyrics-card-checkbox">
+                  <div class="lyrics-card-checkbox-dot" />
+                </div>
+                <div class="lyrics-card-content">
+                  <div class="lyrics-card-header">
+                    <span class="lyrics-card-title">{{ appliedResult.label || "在线歌词" }}</span>
+                  </div>
+                  <div class="lyrics-card-preview">{{ appliedLyricsText }}</div>
+                </div>
+              </div>
+            </div>
+            <div
+              v-if="!subtitles.length && appliedResult"
+              style="display: flex; justify-content: center; margin-top: 12px"
+            >
+              <UiButton size="small" @click="skipLyrics">跳过歌词嵌入</UiButton>
             </div>
           </div>
         </div>
@@ -1941,8 +2276,8 @@ function openWorkshop(item?: SubTitle) {
               />
               <UiAlert type="info" style="margin-top: 8px">
                 💡
-                时间轴采用「左对齐」编辑逻辑（与常见剪辑软件不同）：每个色块只控制本句的开始时间，右侧自动延伸填充至下一句的开始位置（自动对齐，不产生间隙或重叠）。若遇到异常
-                bug，点击下方「取消」关闭工作台并重新进入，即可重置工作状态。
+                时间轴采用「左对齐」编辑逻辑（与常见剪辑软件不同）：每个色块只控制本句的开始时间，右侧自动延伸填充至下一句的开始位置（自动对齐，不产生间隙或重叠）。工作台关闭后仍会记住当前状态；若遇到异常
+                bug，请关闭整个下载窗口后重新打开以重置工作状态。
               </UiAlert>
             </div>
           </Transition>
