@@ -714,6 +714,71 @@ function onTimelineWordCommit(lineIndex: number, words: WordTiming[]) {
 }
 
 /**
+ * 行内撤销：只回滚选中行的**字级相对位置**（word.startMs − 行 start），
+ * 不改变整行的开始时间——行 start 由行级编辑/整体偏移负责，字级编辑按
+ * 「行锚定」相对位置生效，行整体平移时相对位置本就应该跟着走。
+ * 基线取首次编辑前的 enhancedLrc；恢复值 = 基线相对偏移 + 当前行标签。
+ * 文本不回滚（文本编辑由左面板/全局撤销负责）。
+ */
+function onTimelineLineReset(index: number) {
+  const data = editLyricsData.value?.data;
+  if (!data || !timelineDirty.value || !timelineBaselineEnhanced.value || !fromData.enhancedLrc) {
+    Message.info("当前行没有可撤销的字级编辑");
+    return;
+  }
+  const baseParsed = parseEnhancedLrc(timelineBaselineEnhanced.value);
+  const curParsed = parseEnhancedLrc(fromData.enhancedLrc);
+  const baseLine = baseParsed.lines[index];
+  const curLine = curParsed.lines[index];
+  if (
+    !baseLine ||
+    !curLine ||
+    baseParsed.lines.length !== curParsed.lines.length ||
+    baseLine.words.length !== curLine.words.length
+  ) {
+    Message.info("当前行没有可撤销的字级编辑");
+    return;
+  }
+
+  // 只比较行内相对偏移；行 start 变化不算「行内编辑」
+  const offsetsEqual = curLine.words.every(
+    (word, i) => word.startMs - curLine.startMs === baseLine.words[i].startMs - baseLine.startMs,
+  );
+  if (offsetsEqual) {
+    Message.info("当前行没有可撤销的字级编辑");
+    return;
+  }
+
+  // 行标签（整行时间）保持当前值，仅把基线相对偏移重新落到该行上
+  const lineShift = curLine.startMs - baseLine.startMs;
+  const restoredLine = {
+    ...curLine,
+    words: curLine.words.map((word, i) => ({
+      ...word,
+      startMs: baseLine.words[i].startMs + lineShift,
+    })),
+  };
+  const lines = curParsed.lines.map((line, i) => (i === index ? restoredLine : line));
+  fromData.enhancedLrc = wordLyricsToEnhancedLrc(lines, curParsed.hasWordTags);
+
+  // 编辑框行拼接同步：仅该行、且框文本仍与原行匹配时
+  const boxParsed = parseEnhancedLrc(editableOnlineLyrics.value);
+  if (
+    boxParsed.lines.length === curParsed.lines.length &&
+    boxParsed.lines[index]?.text === curLine.text
+  ) {
+    const arr = editableOnlineLyrics.value.split(/\r?\n/);
+    arr[boxParsed.rawIndices[index]] = wordLyricsToEnhancedLrc(
+      [restoredLine],
+      curParsed.hasWordTags,
+    );
+    editableOnlineLyrics.value = arr.join("\n");
+  }
+
+  Message.success("已撤销当前行的字级编辑（行开始时间不变）");
+}
+
+/**
  * 撤销所有时间轴编辑：恢复到首次编辑前的原始快照。
  * 会同步恢复左面板文本（_editBody）、enhancedLrc（含行级拖拽与字条微调）、
  * 清 dirty；ai 模式曾被提升为 ai-corrected 但基线内容与原 AI zip 等价，
@@ -2271,6 +2336,7 @@ onBeforeUnmount(() => {
                 :dirty="timelineDirty"
                 @commit="onTimelineCommit"
                 @commit-words="onTimelineWordCommit"
+                @reset-line="onTimelineLineReset"
                 @select="onTimelineSelect"
                 @reset="resetTimelineEdits"
               />

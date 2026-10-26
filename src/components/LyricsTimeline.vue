@@ -30,6 +30,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: "commit", lines: Lyrics): void;
   (e: "commitWords", lineIndex: number, words: WordTiming[]): void;
+  /** 行内撤销：恢复该行的字级相对位置（行 start 不变） */
+  (e: "resetLine", index: number): void;
   (e: "select", index: number): void;
   (e: "reset"): void;
 }>();
@@ -67,13 +69,34 @@ const selectedId = ref<number | null>(null);
 const activeIndex = ref(-1);
 /** 当前活跃词下标（-1 = 无高亮）：仅在 updateActiveIndex 内门控写入（词级频率） */
 const activeWordIndex = ref(-1);
-/** 字条当前选中词下标（依赖 selectedId 行选中） */
+/** 行内面板当前选中词下标（依赖 selectedId 行选中） */
 const selectedWordId = ref<number | null>(null);
+
+/** 行内可视化子时间轴：字块轨道宽度、行内播放指针、是否落在选中行内、拖拽预览 */
+const wordTrackEl = ref<HTMLElement | null>(null);
+const wordPlayheadEl = ref<HTMLElement | null>(null);
+const wordTrackW = ref(0);
+const wordInLine = ref(false);
+const wordDragPreviewMs = ref<number | null>(null);
+/** 字块拖拽状态（普通对象避免响应式开销；模板只依赖 wordDragPreviewMs） */
+const wordDrag = {
+  active: false,
+  moved: false,
+  index: -1,
+  lineIndex: -1,
+  startClientX: 0,
+  startMs: 0,
+  lastMs: 0,
+};
 const isPlaying = ref(false);
 const hasVideo = ref(false);
 const followPlayhead = ref(true);
 /** 点击时间块时是否将播放指针跳到该块开始时间（与「跟随播放指针」相互独立的两个功能） */
 const seekOnClick = ref(true);
+/** 选中行是否跟随播放指针（独立于视口跟随：播放头跨句时自动选中该行） */
+const followSelectedLine = ref(false);
+/** 上一次应用「选中行跟随」的播放时间（避免行表变化等非指针移动场景误改选中） */
+let lastFollowTimeMs = Number.NaN;
 const windowSec = ref(30);
 const viewStartMs = ref(0);
 const trackW = ref(0);
@@ -267,9 +290,32 @@ watch(
 
 function syncPlayheadDom() {
   const el = playheadEl.value;
-  if (!el) return;
-  const x = ((displayTimeMs - viewStartMs.value) / 1000) * pxPerSec.value;
-  el.style.transform = `translate3d(${x}px, 0, 0)`;
+  if (el) {
+    const x = ((displayTimeMs - viewStartMs.value) / 1000) * pxPerSec.value;
+    el.style.transform = `translate3d(${x}px, 0, 0)`;
+  }
+  syncWordPlayheadDom();
+}
+
+/**
+ * 行内子时间轴播放指针：仅在播放指针落在选中行内时可见并同步；
+ * 越界时把指针移出可视区，由头部提示「播放指针不在行内」。
+ * wordInLine 仅在跨越行边界时写一次（rAF 每帧不写响应式）。
+ */
+function syncWordPlayheadDom() {
+  const el = wordPlayheadEl.value;
+  const wp = wordPanel.value;
+  if (!el || !wp) {
+    if (wordInLine.value) wordInLine.value = false;
+    return;
+  }
+  const inLine = displayTimeMs >= wp.startAbs && displayTimeMs < wp.endAbs;
+  if (inLine !== wordInLine.value) wordInLine.value = inLine;
+  const transform = inLine
+    ? `translate3d(${wp.span > 0 ? ((displayTimeMs - wp.startAbs) / wp.span) * wordTrackW.value : 0}px, 0, 0)`
+    : "translate3d(-9999px, 0, 0)";
+  // 逐帧调用：仅位移变化时写 DOM
+  if (el.style.transform !== transform) el.style.transform = transform;
 }
 
 function writeStatusTime() {
@@ -302,11 +348,34 @@ function updateActiveIndex() {
   const idx = findActiveIndex(displayTimeMs);
   if (idx !== activeIndex.value) activeIndex.value = idx;
   updateActiveWord(idx);
+  syncSelectedToPlayhead(idx);
 }
 
 /**
+ * 选中行跟随播放指针：仅在播放时间真正变化时应用——行表重排/拖拽提交
+ * 不改变播放时间，不应抢走用户刚选中的行；手动点击选行也保持到指针下次移动。
+ */
+function syncSelectedToPlayhead(idx: number) {
+  if (!followSelectedLine.value) return;
+  if (displayTimeMs === lastFollowTimeMs) return;
+  lastFollowTimeMs = displayTimeMs;
+  // 拖拽/平移期间不抢选中行，避免字块拖拽中途切换目标行
+  if (wordDrag.active || drag.active || pan.active) return;
+  if (idx < 0 || selectedId.value === idx) return;
+  selectedId.value = idx;
+  emit("select", idx);
+}
+
+watch(followSelectedLine, (on) => {
+  if (!on) return;
+  // 开启时立即对齐当前播放头所在行（暂停状态下也生效）
+  lastFollowTimeMs = Number.NaN;
+  updateActiveIndex();
+});
+
+/**
  * 行 i 的逐字资格：逐字模式、数据齐、行数与时间轴对齐、文本一致。
- * 文本不一致（框内已改但未归并的行）回退纯文本展示，高亮与字条同时停用。
+ * 文本不一致（框内已改但未归并的行）回退纯文本展示，高亮与行内面板同时停用。
  */
 function eligibleWordLine(i: number): WordLyricLine | null {
   const wl = props.wordLines;
@@ -344,7 +413,7 @@ watch([viewStartMs, pxPerSec], syncPlayheadDom);
 // 时间表被整体改写（commit/整体偏移/重同步）后，播放指针所在的行可能变化，重算活跃行
 watch(workingLines, updateActiveIndex);
 
-// 字级时间被改写（字条微调/行级写回/撤销）后刷新高亮与字条选中
+// 字级时间被改写（行内面板微调/行级写回/撤销）后刷新高亮与字词选中
 watch(
   () => props.wordLines,
   () => {
@@ -491,7 +560,8 @@ function onDocMouseMove(e: MouseEvent) {
   if (docRafId) cancelAnimationFrame(docRafId);
   docRafId = requestAnimationFrame(() => {
     docRafId = 0;
-    if (drag.active) applyDrag(pendingClientX);
+    if (wordDrag.active) applyWordDrag(pendingClientX);
+    else if (drag.active) applyDrag(pendingClientX);
     else if (pan.active) applyPan(pendingClientX);
     else if (scrollbar.active) applyScrollbar(pendingClientX);
   });
@@ -505,7 +575,23 @@ function onDocMouseUp(e: MouseEvent) {
   document.removeEventListener("mousemove", onDocMouseMove);
   document.removeEventListener("mouseup", onDocMouseUp);
 
-  if (drag.active) {
+  if (wordDrag.active) {
+    const i = wordDrag.lineIndex;
+    const j = wordDrag.index;
+    const moved = wordDrag.moved;
+    const target = wordDrag.lastMs;
+    const line = eligibleWordLine(i);
+    const row = workingLines.value[i];
+    wordDrag.active = false;
+    wordDragPreviewMs.value = null;
+    if (moved) {
+      // 提交后父级同步词级时间；清预览与 prop 更新在同一渲染周期内完成
+      applyWordTime(i, j, target);
+    } else if (seekOnClick.value && line && row && line.words[j]) {
+      // 未拖动视为点击：选中已在 mousedown 完成，按选项跳转播放指针
+      seekTo(row[0] + (line.words[j].startMs - line.startMs));
+    }
+  } else if (drag.active) {
     const i = drag.index;
     if (drag.moved) {
       applyDrag(e.clientX);
@@ -522,13 +608,15 @@ function onDocMouseUp(e: MouseEvent) {
     drag.blockEl = null;
     drag.timeEl = null;
   } else if (pan.active) {
-    if (!pan.moved && bodyEl.value) {
+    // 先结束平移态再 seek：否则「选中行跟随指针」的拖拽守卫会拦截这次选中
+    const wasClick = !pan.moved;
+    pan.active = false;
+    if (wasClick && bodyEl.value) {
       // 空白单击：seek 到光标时间
       const rect = bodyEl.value.getBoundingClientRect();
       const t = viewStartMs.value + ((e.clientX - rect.left) / pxPerSec.value) * 1000;
       seekTo(t);
     }
-    pan.active = false;
   } else if (scrollbar.active) {
     scrollbar.active = false;
   }
@@ -594,50 +682,131 @@ function alignSelectedToPlayhead() {
   replaceLine(i, t);
 }
 
-/** 选中行的字词条数据（资格不满足 → null，字条整体隐藏） */
+/** 选中行的逐字数据（资格不满足 → null，行内面板整体隐藏） */
 const stripLine = computed(() =>
   selectedId.value === null ? null : eligibleWordLine(selectedId.value),
 );
 
-function onWordChipClick(j: number) {
-  selectedWordId.value = j;
+/**
+ * 行内可视化子时间轴：只展示选中行，坐标按「本行时长」自适应铺满，
+ * 与主时间轴同宽但使用独立比例（一句通常只有几秒）。
+ * 词块按「到下一个词开始」延伸；拖拽预览时用 wordDragPreviewMs 覆盖该词起点，
+ * 使前一个词的右缘同步跟随。
+ */
+const wordPanel = computed(() => {
   const i = selectedId.value;
+  if (i === null) return null;
   const line = stripLine.value;
-  // 与色块一致：「点击跳转指针」开启时跳到该词的行锚定时间
-  if (seekOnClick.value && i !== null && line) {
-    seekTo(workingLines.value[i][0] + (line.words[j].startMs - line.startMs));
+  const row = workingLines.value[i];
+  if (!line || !row) return null;
+  const startAbs = row[0];
+  // enhancedLrc 帧 → 时间轴帧：绝对时间 = 行 start + 词相对 offset
+  const anchor = startAbs - line.startMs;
+  let endAbs = lineMax(i, workingLines.value);
+  if (i === workingLines.value.length - 1 && durationMs.value <= startAbs) {
+    // 时长未知/已越过：末行以最后一个字的结束（至少 200ms）为面板右缘，
+    // 否则 MAX_SAFE_INTEGER 会把所有字块压成 0 宽
+    const last = line.words[line.words.length - 1];
+    endAbs = Math.max(anchor + last.startMs + Math.max(last.durMs, 200), startAbs + 1000);
   }
-}
+  const span = Math.max(1, endAbs - startAbs);
+  const points = line.words.map((w, j) => {
+    // 先无条件读取 ref，保证 computed 依赖它（wordDrag 为普通对象不参与追踪）
+    const previewMs = wordDragPreviewMs.value;
+    const startMs =
+      wordDrag.active && wordDrag.index === j && previewMs !== null ? previewMs : w.startMs;
+    return { j, text: w.text, startMs, abs: anchor + startMs };
+  });
+  const words = points.map((w, j) => {
+    const nextAbs = j + 1 < points.length ? points[j + 1].abs : endAbs;
+    const leftMs = Math.min(Math.max(w.abs, startAbs), endAbs);
+    const rightMs = Math.max(Math.min(nextAbs, endAbs), leftMs);
+    return {
+      ...w,
+      time: formatMsFull(w.abs),
+      leftPct: ((leftMs - startAbs) / span) * 100,
+      widthPct: ((rightMs - leftMs) / span) * 100,
+    };
+  });
+  return { i, line, startAbs, endAbs, span, anchor, words };
+});
 
-/** 字词邻接夹紧后写回父级（enhancedLrc 帧：行内 [prev, next]，首词≥行start，末词≤下一行/时长） */
-function applyWordTime(i: number, j: number, target: number) {
-  const line = stripLine.value;
+/** 行内标尺：相对本行开始，选使刻度间距 ≥60px 的档位 */
+const wordRulerTicks = computed(() => {
+  const wp = wordPanel.value;
+  if (!wp || wordTrackW.value <= 0) return [];
+  const candidates = [50, 100, 200, 250, 500, 1000, 2000, 5000];
+  const step = candidates.find((s) => (s / wp.span) * wordTrackW.value >= 60) ?? 5000;
+  const digits = step % 1000 === 0 ? 1 : step % 100 === 0 ? 1 : 2;
+  const ticks: Array<{ t: number; leftPct: number; label: string }> = [];
+  for (let rel = 0; rel <= wp.span + step; rel += step) {
+    ticks.push({
+      t: wp.startAbs + rel,
+      leftPct: (rel / wp.span) * 100,
+      label: `+${(rel / 1000).toFixed(digits)}s`,
+    });
+  }
+  return ticks;
+});
+
+/** 头部信息：选中字序号 + 绝对开始时间（拖拽中随预览实时变化） */
+const selectedWordInfo = computed(() => {
+  const wp = wordPanel.value;
+  const j = selectedWordId.value;
+  if (!wp || j === null || !wp.words[j]) return "未选中字";
+  const w = wp.words[j];
+  return `第 ${j + 1}/${wp.words.length} 字 · ${w.time}`;
+});
+
+// 字级数据变化（换源/撤销/归并）后选中词可能越界，直接清空避免微调写错字
+watch(stripLine, (line) => {
+  if (selectedWordId.value !== null && (!line || !line.words[selectedWordId.value])) {
+    selectedWordId.value = null;
+  }
+});
+
+/**
+ * 字词可调范围（enhancedLrc 帧）：行内邻接，首词 ≥ 行 start，
+ * 末词 ≤ 下一行 start（时长未知时为 MAX）。
+ */
+function wordClampRange(i: number, j: number, line: WordLyricLine): { min: number; max: number } {
   const wl = props.wordLines;
-  if (!line || !wl) return;
-  const words = line.words.map((w): WordTiming => ({ ...w }));
+  const words = line.words;
   const nextLineStart =
-    i + 1 < wl.length
+    wl && i + 1 < wl.length
       ? wl[i + 1].startMs
       : durationMs.value > 0
         ? durationMs.value
         : Number.MAX_SAFE_INTEGER;
-  const min = j === 0 ? line.startMs : words[j - 1].startMs;
-  const max = j < words.length - 1 ? words[j + 1].startMs : nextLineStart;
+  return {
+    min: j === 0 ? line.startMs : words[j - 1].startMs,
+    max: j < words.length - 1 ? words[j + 1].startMs : nextLineStart,
+  };
+}
+
+/** 字词邻接夹紧后写回父级；返回是否真正提交（拖拽据此决定是否保留预览） */
+function applyWordTime(i: number, j: number, target: number): boolean {
+  // 按行号取数而非当前选中行：拖拽期间选中行变化也不会写错行
+  const line = eligibleWordLine(i);
+  if (!line || !props.wordLines || !line.words[j]) return false;
+  const words = line.words.map((w): WordTiming => ({ ...w }));
+  const { min, max } = wordClampRange(i, j, line);
   const t = Math.min(Math.max(Math.round(target), min), max);
   if (t === words[j].startMs) {
     Message.info("已到达边界");
-    return;
+    return false;
   }
   words[j].startMs = t;
   emit("commitWords", i, words);
+  return true;
 }
 
 function nudgeWord(deltaMs: number) {
   const i = requireSelection();
   if (i === null) return;
   const j = selectedWordId.value;
-  const line = stripLine.value;
-  if (j === null || !line) {
+  const line = eligibleWordLine(i);
+  if (j === null || !line || !line.words[j]) {
     Message.info("请先点击选择字词");
     return;
   }
@@ -648,8 +817,8 @@ function alignWordToPlayhead() {
   const i = requireSelection();
   if (i === null) return;
   const j = selectedWordId.value;
-  const line = stripLine.value;
-  if (j === null || !line) {
+  const line = eligibleWordLine(i);
+  if (j === null || !line || !line.words[j]) {
     Message.info("请先点击选择字词");
     return;
   }
@@ -657,6 +826,82 @@ function alignWordToPlayhead() {
   const target = line.startMs + (displayTimeMs - workingLines.value[i][0]);
   applyWordTime(i, j, target);
 }
+
+function onWordBlockMouseDown(e: MouseEvent, j: number) {
+  if (e.button !== 0) return;
+  const i = selectedId.value;
+  const line = stripLine.value;
+  if (i === null || !line) return;
+  e.preventDefault();
+  e.stopPropagation();
+  selectedWordId.value = j;
+  wordDrag.active = true;
+  wordDrag.moved = false;
+  wordDrag.index = j;
+  wordDrag.lineIndex = i;
+  wordDrag.startClientX = e.clientX;
+  wordDrag.startMs = line.words[j].startMs;
+  wordDrag.lastMs = line.words[j].startMs;
+  wordDragPreviewMs.value = line.words[j].startMs;
+  document.addEventListener("mousemove", onDocMouseMove);
+  document.addEventListener("mouseup", onDocMouseUp);
+}
+
+function applyWordDrag(clientX: number) {
+  const i = wordDrag.lineIndex;
+  const line = eligibleWordLine(i);
+  const wp = wordPanel.value;
+  if (!line || !wp || wp.i !== i || wordDrag.index < 0 || wordTrackW.value <= 0) return;
+  const j = wordDrag.index;
+  const range = wordClampRange(i, j, line);
+  const deltaPx = clientX - wordDrag.startClientX;
+  if (Math.abs(deltaPx) > MOVE_THRESHOLD_PX) wordDrag.moved = true;
+  // 行内面板铺满本行时长：像素位移按面板宽度换算为毫秒（与显示比例一致）
+  let t = wordDrag.startMs + (deltaPx / wordTrackW.value) * wp.span;
+  // 与主时间轴一致：距播放指针 SNAP_MS 内磁吸（目标须在可调范围内）
+  const playheadInFrame = displayTimeMs - wp.anchor;
+  if (
+    Math.abs(t - playheadInFrame) < SNAP_MS &&
+    playheadInFrame >= range.min &&
+    playheadInFrame <= range.max
+  ) {
+    t = playheadInFrame;
+  }
+  t = Math.min(Math.max(t, range.min), range.max);
+  wordDrag.lastMs = Math.round(t);
+  wordDragPreviewMs.value = wordDrag.lastMs;
+}
+
+/** 行内空白处点击：把播放指针移到本行内的对应时间（与主时间轴空白点击一致） */
+function onWordTrackMouseDown(e: MouseEvent) {
+  if (e.button !== 0) return;
+  const wp = wordPanel.value;
+  const track = wordTrackEl.value;
+  if (!wp || !track) return;
+  e.preventDefault();
+  const rect = track.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+  seekTo(wp.startAbs + ratio * wp.span);
+}
+
+// 行内面板出现/消失时接上尺寸观察，驱动标尺与播放指针像素换算
+watch(wordTrackEl, (el, oldEl) => {
+  if (oldEl) resizeObserver?.unobserve(oldEl);
+  if (el) {
+    if (resizeObserver) resizeObserver.observe(el);
+    wordTrackW.value = el.clientWidth;
+  } else {
+    wordTrackW.value = 0;
+  }
+});
+
+watch(wordTrackW, syncWordPlayheadDom);
+
+// 选中行 / 行表 / 逐字数据 / 时长变化后，等 DOM 更新完再同步行内播放指针
+watch([selectedId, workingLines, () => props.wordLines, durationMs], () =>
+  nextTick(syncWordPlayheadDom),
+);
 
 function applyShiftAll() {
   const raw = shiftInput.value.trim();
@@ -779,12 +1024,17 @@ onMounted(() => {
 
   if (trackEl.value && typeof ResizeObserver !== "undefined") {
     resizeObserver = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect.width ?? 0;
-      trackW.value = w;
+      for (const entry of entries) {
+        const w = entry.contentRect.width;
+        if (entry.target === trackEl.value) trackW.value = w;
+        else if (entry.target === wordTrackEl.value) wordTrackW.value = w;
+      }
     });
     resizeObserver.observe(trackEl.value);
+    if (wordTrackEl.value) resizeObserver.observe(wordTrackEl.value);
   } else if (trackEl.value) {
     trackW.value = trackEl.value.clientWidth;
+    if (wordTrackEl.value) wordTrackW.value = wordTrackEl.value.clientWidth;
   }
 
   // 初始视口对准第一句附近
@@ -816,6 +1066,8 @@ onUnmounted(() => {
   drag.active = false;
   pan.active = false;
   scrollbar.active = false;
+  wordDrag.active = false;
+  wordDragPreviewMs.value = null;
 });
 </script>
 
@@ -823,7 +1075,7 @@ onUnmounted(() => {
   <div class="lyrics-timeline">
     <UiAlert v-if="enhanced" type="warning" style="margin-bottom: 8px">
       逐字歌词模式：行级拖拽 /
-      整体偏移会同步平移该句的行级与全部字级时间（保持句内相对间隔）；字级微调请选中行后使用下方「逐字微调」。导出逐字时间以
+      整体偏移会同步平移该句的行级与全部字级时间（保持句内相对间隔）；字级微调请选中行后，在下方「逐字微调」行内时间轴上拖动字块（播放指针在行内时自动同步）。导出逐字时间以
       Enhanced LRC 为准，「撤销」可整体回滚。
     </UiAlert>
     <UiAlert v-if="!hasVideo" type="warning" style="margin-bottom: 8px">
@@ -856,6 +1108,12 @@ onUnmounted(() => {
       >
         点击跳转指针
       </UiCheckbox>
+      <UiCheckbox
+        v-model="followSelectedLine"
+        title="开启后，播放指针移动时自动选中其所在行，行内可视化调节面板随之切换到该行"
+      >
+        选中行跟随指针
+      </UiCheckbox>
       <span class="lt-divider"></span>
       <span class="lt-label">整体偏移(秒)</span>
       <UiInput
@@ -886,44 +1144,6 @@ onUnmounted(() => {
         @click="emit('reset')"
       >
         撤销
-      </UiButton>
-    </div>
-
-    <!-- 逐字微调字条：选中行后显示其字级时间；点选字词（可试听跳转），
-         按钮做邻接夹紧微调，写回父级 enhancedLrc（行标签不动） -->
-    <div v-if="stripLine" class="lt-wordstrip">
-      <span class="lt-label">逐字微调</span>
-      <button
-        v-for="(w, j) in stripLine.words"
-        :key="j"
-        type="button"
-        class="lt-word-chip"
-        :class="{ 'lt-word-chip-selected': selectedWordId === j }"
-        :title="formatMsFull(w.startMs)"
-        @click="onWordChipClick(j)"
-      >
-        {{ w.text }}
-      </button>
-      <span class="lt-divider"></span>
-      <UiButton size="small" :disabled="selectedWordId === null" @click="nudgeWord(-50)">
-        −50ms
-      </UiButton>
-      <UiButton size="small" :disabled="selectedWordId === null" @click="nudgeWord(-10)">
-        −10ms
-      </UiButton>
-      <UiButton size="small" :disabled="selectedWordId === null" @click="nudgeWord(10)">
-        +10ms
-      </UiButton>
-      <UiButton size="small" :disabled="selectedWordId === null" @click="nudgeWord(50)">
-        +50ms
-      </UiButton>
-      <UiButton
-        size="small"
-        :disabled="selectedWordId === null"
-        title="将选中字词的开始时间设为播放指针当前所在的时间点"
-        @click="alignWordToPlayhead"
-      >
-        对齐到播放指针
       </UiButton>
     </div>
 
@@ -988,6 +1208,81 @@ onUnmounted(() => {
         :style="scrollThumbStyle"
         @mousedown.stop="onScrollbarThumbDown"
       ></div>
+    </div>
+
+    <!-- 行内可视化子时间轴：逐字模式 + 选中行时出现，与主时间轴同宽；
+         只展示选中行的字块，播放指针在行内时同步，越界给出提示 -->
+    <div v-if="wordPanel" class="lt-word-panel">
+      <div class="lt-word-header">
+        <span class="lt-word-title">逐字微调 · 第 {{ wordPanel.i + 1 }} 句</span>
+        <span class="lt-word-selected">{{ selectedWordInfo }}</span>
+        <span class="lt-word-hint" :class="{ 'lt-word-hint-out': !wordInLine }">
+          {{ wordInLine ? "播放指针在行内" : "播放指针不在行内" }}
+        </span>
+        <span class="lt-divider"></span>
+        <UiButton size="small" :disabled="selectedWordId === null" @click="nudgeWord(-50)">
+          −50ms
+        </UiButton>
+        <UiButton size="small" :disabled="selectedWordId === null" @click="nudgeWord(-10)">
+          −10ms
+        </UiButton>
+        <UiButton size="small" :disabled="selectedWordId === null" @click="nudgeWord(10)">
+          +10ms
+        </UiButton>
+        <UiButton size="small" :disabled="selectedWordId === null" @click="nudgeWord(50)">
+          +50ms
+        </UiButton>
+        <UiButton
+          size="small"
+          :disabled="selectedWordId === null"
+          title="将选中字词的开始时间设为播放指针当前所在的时间点"
+          @click="alignWordToPlayhead"
+        >
+          对齐到播放指针
+        </UiButton>
+        <span class="lt-divider"></span>
+        <UiButton
+          size="small"
+          :disabled="!dirty"
+          title="撤销当前选中行的字级相对位置编辑（不改变行开始时间）"
+          @click="emit('resetLine', wordPanel.i)"
+        >
+          行内撤销
+        </UiButton>
+      </div>
+      <div class="lt-word-ruler">
+        <div
+          v-for="tick in wordRulerTicks"
+          :key="tick.t"
+          class="lt-word-tick"
+          :style="{ left: tick.leftPct + '%' }"
+        >
+          <span class="lt-word-tick-label">{{ tick.label }}</span>
+        </div>
+      </div>
+      <div
+        ref="wordTrackEl"
+        class="lt-word-track"
+        title="拖动字块调整该字开始时间；点击空白处跳转播放指针"
+        @mousedown="onWordTrackMouseDown"
+      >
+        <div
+          v-for="w in wordPanel.words"
+          :key="w.j"
+          class="lt-word-block"
+          :class="{
+            'lt-word-block-selected': selectedWordId === w.j,
+            'lt-word-block-sung': wordInLine && activeWordIndex === w.j,
+            'lt-word-block-dragging': wordDragPreviewMs !== null && selectedWordId === w.j,
+          }"
+          :style="{ left: w.leftPct + '%', width: w.widthPct + '%' }"
+          :title="`${w.time} ${w.text}`"
+          @mousedown.stop="onWordBlockMouseDown($event, w.j)"
+        >
+          <span class="lt-word-block-text">{{ w.text || "♪" }}</span>
+        </div>
+        <div ref="wordPlayheadEl" class="lt-word-playhead"></div>
+      </div>
     </div>
 
     <!-- 当前歌词预览：跟随播放指针所在句（上一句/当前句/下一句），点击任意行跳转试听。
@@ -1329,40 +1624,139 @@ onUnmounted(() => {
   color: var(--color-bili-blue, #00aeec);
 }
 
-/* 逐字微调字条：选中行的词 chips + 微调按钮（工具栏下第二行） */
-.lt-wordstrip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
+/* 行内可视化子时间轴：与主时间轴同宽的选中行字块编辑面板 */
+.lt-word-panel {
+  position: relative;
   border: 1px solid var(--color-bili-border, #e3e5e7);
   border-radius: 6px;
   background: var(--color-bili-bg, #fff);
+  overflow: hidden;
 }
 
-.lt-word-chip {
-  font-size: 13px;
-  line-height: 1.4;
-  padding: 2px 8px;
-  border: 1px solid var(--color-bili-border, #e3e5e7);
-  border-radius: 10px;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
+.lt-word-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--color-bili-border, #e3e5e7);
+}
+
+.lt-word-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-bili-text-secondary, #666);
+  white-space: nowrap;
+}
+
+.lt-word-selected {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-bili-blue, #00aeec);
+  white-space: nowrap;
+}
+
+.lt-word-hint {
+  margin-left: auto;
+  font-size: 12px;
+  color: #18a058;
+  white-space: nowrap;
+}
+
+.lt-word-hint-out {
+  color: #faad14;
+}
+
+.lt-word-ruler {
+  position: relative;
+  height: 20px;
+  border-bottom: 1px solid var(--color-bili-border, #e3e5e7);
+  overflow: hidden;
+}
+
+.lt-word-tick {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  border-left: 1px solid var(--color-bili-border, #d0d3d6);
+  padding-left: 4px;
+  pointer-events: none;
+}
+
+.lt-word-tick-label {
+  font-size: 10px;
+  line-height: 20px;
+  color: var(--color-bili-text-muted, #999);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lt-word-track {
+  position: relative;
+  height: 52px;
+  overflow: hidden;
+  user-select: none;
+  cursor: crosshair;
+}
+
+.lt-word-block {
+  position: absolute;
+  top: 8px;
+  height: 36px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  /* 与主时间轴一致：块本体不设 padding / min-width，近零时长可收缩到 1px 边框 */
+  background: rgba(0, 174, 236, 0.12);
+  border: 1px solid rgba(0, 174, 236, 0.45);
+  border-radius: 4px;
+  cursor: grab;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--color-bili-text, #18191c);
   transition:
     background 0.15s ease,
     border-color 0.15s ease;
 }
 
-.lt-word-chip:hover {
+.lt-word-block:hover {
+  background: rgba(0, 174, 236, 0.22);
+}
+
+.lt-word-block-selected {
+  outline: 2px solid var(--color-bili-blue, #00aeec);
+  outline-offset: 1px;
+  z-index: 2;
+}
+
+.lt-word-block-sung {
+  background: rgba(0, 174, 236, 0.3);
   border-color: var(--color-bili-blue, #00aeec);
 }
 
-.lt-word-chip-selected {
+.lt-word-block-dragging {
+  cursor: grabbing;
+  z-index: 3;
+}
+
+.lt-word-block-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 6px;
+}
+
+.lt-word-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  margin-left: -1px;
   background: var(--color-bili-blue, #00aeec);
-  border-color: var(--color-bili-blue, #00aeec);
-  color: #fff;
+  pointer-events: none;
+  z-index: 3;
+  will-change: transform;
 }
 
 .lt-clip-mask {
@@ -1551,27 +1945,53 @@ body[data-theme="dark"] .lt-word-sung {
   color: #33c5ff;
 }
 
-body[arco-theme="dark"] .lt-wordstrip,
-body[data-theme="dark"] .lt-wordstrip {
+body[arco-theme="dark"] .lt-word-panel,
+body[data-theme="dark"] .lt-word-panel {
   background: #1f1f1f;
   border-color: #444;
 }
 
-body[arco-theme="dark"] .lt-word-chip,
-body[data-theme="dark"] .lt-word-chip {
-  border-color: #444;
+body[arco-theme="dark"] .lt-word-header,
+body[data-theme="dark"] .lt-word-header,
+body[arco-theme="dark"] .lt-word-ruler,
+body[data-theme="dark"] .lt-word-ruler {
+  border-bottom-color: #444;
+}
+
+body[arco-theme="dark"] .lt-word-title,
+body[data-theme="dark"] .lt-word-title {
+  color: #999;
+}
+
+body[arco-theme="dark"] .lt-word-tick,
+body[data-theme="dark"] .lt-word-tick {
+  border-left-color: #3a3a3a;
+}
+
+body[arco-theme="dark"] .lt-word-tick-label,
+body[data-theme="dark"] .lt-word-tick-label {
+  color: #999;
+}
+
+body[arco-theme="dark"] .lt-word-block,
+body[data-theme="dark"] .lt-word-block {
+  background: rgba(0, 174, 236, 0.16);
+  border-color: rgba(0, 174, 236, 0.5);
   color: #e0e0e0;
 }
 
-body[arco-theme="dark"] .lt-word-chip:hover,
-body[data-theme="dark"] .lt-word-chip:hover {
-  border-color: #00aeec;
+body[arco-theme="dark"] .lt-word-block:hover,
+body[data-theme="dark"] .lt-word-block:hover {
+  background: rgba(0, 174, 236, 0.26);
 }
 
-body[arco-theme="dark"] .lt-word-chip-selected,
-body[data-theme="dark"] .lt-word-chip-selected {
-  background: #00aeec;
-  border-color: #00aeec;
-  color: #fff;
+body[arco-theme="dark"] .lt-word-block-sung,
+body[data-theme="dark"] .lt-word-block-sung {
+  background: rgba(0, 174, 236, 0.34);
+}
+
+body[arco-theme="dark"] .lt-word-hint-out,
+body[data-theme="dark"] .lt-word-hint-out {
+  color: #e6a23c;
 }
 </style>

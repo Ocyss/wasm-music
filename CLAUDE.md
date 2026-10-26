@@ -99,7 +99,7 @@ Key `userConfig` fields:
 - `result` 保存最近一次「确定」的导出结果（含 `enhancedLrc`/`useEnhancedLyrics`），`next()` 以它为准；主面板据此显示「已应用在线歌词」卡片/提示。修改字幕选择或跳过会 `clearWorkshopResult`，同时清掉逐字导出态，防止残留 `enhancedLrc` 被 audio.vue 误用。
 - **无 AI 字幕**：默认 `noSubtitle=true`（自动跳过嵌入）；若用户在工作台选定在线歌词并确定，则保留结果、不再提示「没有字幕」。`selectedSourceId`/`skipped` 一并持久化。
 - 兜底仍是主窗口生命周期：`fromData.reset()`（新下载窗口/切换视频）会清空 `lyricsWorkshop`。工作台已长期稳定，不要再恢复「关闭即重置」。
-- 恢复草稿时 `suppressWorkshopRestore` 抑制 `formatKey`/`lyricsType`/`onlineLyricsIndex` 三个 watcher（`loadedOnlineLyricsIndex` 记录已加载候选），避免 pristine 重建右框吞掉手动编辑与字条微调；`_editBody` 写入前照例 `markInternalEditBodyWrite()`。
+- 恢复草稿时 `suppressWorkshopRestore` 抑制 `formatKey`/`lyricsType`/`onlineLyricsIndex` 三个 watcher（`loadedOnlineLyricsIndex` 记录已加载候选），避免 pristine 重建右框吞掉手动编辑与字级微调；`_editBody` 写入前照例 `markInternalEditBodyWrite()`。
 
 **Smart Correction** (`src/utils/lyricsCorrector.ts`):
 
@@ -151,16 +151,18 @@ Key `userConfig` fields:
 - **渲染要点**：歌词块**不设 padding、不设最小宽度**（border-box 下 `width:0` 会被 padding+border 撑到 ~18px 压进下一句）；可见窗口行过滤；等时间戳合法、按序存储。
 - **播放指针**（界面对播放头的统一称呼）：`displayTimeMs` 非响应式、rAF 循环仅在播放中运行，每帧只直写 `transform`/状态栏文本（内容未变不写 DOM），活跃行二分查找跨句才更新；三个拖拽态（块拖/平移/滚动条）共享一对 document 监听 + rAF 分支。**禁止展开原生 MouseEvent**（clip.vue 曾因此丢 `clientX`）。
 - **数据流**：`getTimelineLines()` 按三模式物化（online/ai-corrected 读 `_lyricsBody`，纯 ai 为 `body.from × _editBody` zip；**online 的右框兜底解析需 `useOnlineLyrics` 为真**——无 AI 字幕时 `initWorkshop` 默认进 online 模式且自动搜索会填充候选框，无条件解析会让时间轴显示从未应用过的在线歌词）→ `onTimelineCommit` 行数守恒校验、**ai → ai-corrected 双 ref 提升**（否则 `next()` 只读 `body[].from` 会静默丢编辑）。编辑侧一律**源视频时间**（clip/speed 前），导出时才由 `processLyrics` 换算。
-- **溢出检查**：整体偏移钳制**统一位移量**到 `[-首句, max(0, 时长-末句)]`（逐行 clamp 会让边界行堆叠破坏行距），被钳制时 info 提示实际生效值。**上界必须地板到 0**：歌词超出视频时长时（在线整首 vs 短片段）裸的 `时长-末句` 为负，`Math.min` 会把正向请求钳成负 delta（info 显示异常负数并整表倒退）且绕过 `deltaMs===0` 的边界拒绝——地板后区间恒非空、钳制与请求同号，超长歌词只回收不右移；时长未知（`durationMs=0`）时上界为 `MAX`（右边界缺失，由 `loadedmetadata`/`durationchange` 监听补写时长）。字条微调按行内词邻接 + `[行start, 下一行start|时长]` 钳制。原「开始时间」输入及其 `handleOk` 时长校验已删除。
+- **溢出检查**：整体偏移钳制**统一位移量**到 `[-首句, max(0, 时长-末句)]`（逐行 clamp 会让边界行堆叠破坏行距），被钳制时 info 提示实际生效值。**上界必须地板到 0**：歌词超出视频时长时（在线整首 vs 短片段）裸的 `时长-末句` 为负，`Math.min` 会把正向请求钳成负 delta（info 显示异常负数并整表倒退）且绕过 `deltaMs===0` 的边界拒绝——地板后区间恒非空、钳制与请求同号，超长歌词只回收不右移；时长未知（`durationMs=0`）时上界为 `MAX`（右边界缺失，由 `loadedmetadata`/`durationchange` 监听补写时长）。行内字块微调按行内词邻接 + `[行start, 下一行start|时长]` 钳制。原「开始时间」输入及其 `handleOk` 时长校验已删除。
 - **同步 watcher（`_editBody → _lyricsBody` 单向）**：非 online、行数一致才回写文本（时间戳不动）。同一 watcher 负责**文本编辑激活撤销**：非抑制、非 online 的净变更拍「编辑前」基线（有表用表、无表用编辑前 zip，oldBody 为敲键前值）并置 `timelineDirty`；程序性写入（`initWorkshop`/`restoreWorkshopDraft`/`undoReplace`/智能纠错/`resetTimelineEdits`）必须先 `markInternalEditBodyWrite()`（suppress + nextTick 复位），否则重开工作台撤销就亮。
 - **撤销（`resetTimelineEdits`）**：三方基线快照 `_lyricsBody` + `enhancedLrc` + `_editBody`（在 dirty false→true 的全部入口同刻捕获），一键整体回滚；空基线防御、恢复后按钮须熄灭（不自激活）。
 - **⚠️ `smartCorrected` 必须独立于 `lyricsMode`**：时间轴编辑会把 `ai` 提升为 `ai-corrected`（路由需要），再用 `lyricsMode === 'ai-corrected'` 判断智能纠错会误显示「已纠错」、误入取消分支清空 `_lyricsBody`。
 - **online 模式边界**：文本权威在右侧编辑框，左面板文本不参与同步/激活/导出（`handleOk` 以右侧 parse 为准）。无 AI 字幕时「使用在线歌词」仍可取消（`undoReplaceLyrics` 不再被空 `originalAiText` 守卫拦截），但模式必须保持 `online`——回 `ai` 会让空 body 被行数校验卡死 `next()`。
 - **联动**：时间轴选中 → 左面板 `focus + setSelectionRange` 跳转整行（软换行由浏览器算准；面板 `display:none` 时直接跳过）；「点击跳转指针」与「跟随播放指针」是**独立开关**；换源自动重应用、行数实时警告见工作台节。
 - **增强歌词行级写回（`syncEnhancedLrcFromTimeline`）**：每次 commit 按行计算 `delta = _lyricsBody[i][0] − enhancedLrc行start`，经 `shiftTimestampsInLine` 对该物理行的行标签+全部字标签统一平移（行内间距不变、逐标签钳 ≥0、幂等、行数不齐跳过并 warn）——行级拖拽/整体偏移**全部进导出**，替代旧 `shiftEnhancedLrc`/`globalDelta` 通道（防双重平移，`commit` emit 不再带 delta）。字符串手术而非整表重序列化：行级文档与框内元信息行字节保真。
-- **handleOk 归并契约（逐字）**：时间权威 `_lyricsBody`（总被重基）＞ 框 ＞ `enhancedLrc`；文本权威框 ＞ `enhancedLrc`；字条微调存于 `enhancedLrc`，**`textsDiffer` 门**（框文本与 enhancedLrc 文本有差异才按框重建）保住它——否则 `watch(formatKey)` 用 pristine 重建框后会静默丢掉字条编辑。行数不齐警告保时间轴；非 dirty 整表从框重建。
+- **handleOk 归并契约（逐字）**：时间权威 `_lyricsBody`（总被重基）＞ 框 ＞ `enhancedLrc`；文本权威框 ＞ `enhancedLrc`；字级微调存于 `enhancedLrc`，**`textsDiffer` 门**（框文本与 enhancedLrc 文本有差异才按框重建）保住它——否则 `watch(formatKey)` 用 pristine 重建框后会静默丢掉字级编辑。行数不齐警告保时间轴；非 dirty 整表从框重建。
 - **逐字高亮（预览区当前行）**：`enhancedWordLines` computed 解析 `enhancedLrc`（事件级，绝不读播放头）→ `wordLines` prop；`updateActiveIndex` 末尾**行锚定**算词（绝对 = 时间轴行 start + 词相对 offset，拖拽中高亮随色块走）并**门控写** `activeWordIndex`（词级频率，rAF 每帧只读不写）；资格不满足（非逐字/行级文档/行数不齐/文本未归并/空行）回退纯文本。
-- **字条微调（工具栏下第二行）**：选中行显示字 chips（点选=选词，开「点击跳转指针」时跳到词的行锚定时间）+ ±10/±50ms + 对齐到播放指针；钳制 `[prev词, next词]`、首词≥行 start、末词≤下一行 start|时长。`commitWords` emit → 父级 `onTimelineWordCommit` 改写该行字级时间、**框行拼接同步**（仅该行且框文本仍匹配时，保住元信息行与其它行待编辑文本）、捕获 dirty 基线（与 `onTimelineCommit` 同模式，撤销可回滚）；`_lyricsBody` 不动。
+- **行内可视化子时间轴（`lt-word-panel`）**：逐字模式且存在选中行时，显示在主时间轴下方、与之同宽；只展示选中行的字块，坐标按本行时长自适应铺满（独立于主时间轴窗口比例）。字块可拖动（邻接夹紧 `[prev词, next词]`、首词≥行 start、末词≤下一行 start|时长、距播放指针 80ms 磁吸）；点击字块=选中（「点击跳转指针」开启时跳到该词行锚定时间），点击空白=跳到行内对应时间。头部保留 ±10/±50ms、「对齐到播放指针」与「行内撤销」。行内播放指针按 rAF 直写 `transform`，仅在指针落在选中行内时同步（`wordInLine` 门控写），越界时移出可视区并提示「播放指针不在行内」。`wordRulerTicks` 标尺相对本行开始；`wordTrackW` 由 ResizeObserver 维护；拖拽预览用 `wordDragPreviewMs` 覆盖该词起点（computed 必须无条件读取该 ref 才能建立依赖）。`commitWords` emit → 父级 `onTimelineWordCommit` 改写该行字级时间、**框行拼接同步**、捕获 dirty 基线；`_lyricsBody` 不动。
+- **行内撤销（`resetLine` → `onTimelineLineReset`）**：只回滚选中行的**字级相对位置**（`word.startMs − 行 start`），**不改变整行开始时间**——行 start 由行级编辑/整体偏移负责，字级编辑按「行锚定」相对位置生效，行整体平移时相对位置本就应跟着走。基线取 `timelineBaselineEnhanced`（首次编辑前的 enhancedLrc），恢复值 = 基线相对偏移 + 当前行标签；只比较相对偏移，行 start 变化不算行内编辑。文本不回滚（左面板/全局撤销负责）。恢复后同步框内该行（文本仍匹配时），保证 handleOk 归并不会把旧字级时间写回。
+- **选中行跟随指针（`followSelectedLine`）**：工具栏「点击跳转指针」旁的独立开关。播放时间真正变化时才把 `selectedId` 同步到 `activeIndex` 并 emit `select`（`lastFollowTimeMs` 门控）——行表重排/拖拽提交/手动点选不会被指针覆盖；开启时立即对齐一次当前播放头。与视口「跟随播放指针」、点击跳转指针三者相互独立。
 - 工作台四个 Tab 用 `<Transition name="lyrics-tab" mode="out-in">` 切换（先出后进防双面板并排抖动）。
 
 ### TaskCenter（任务中心）
