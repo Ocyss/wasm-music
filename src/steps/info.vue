@@ -128,6 +128,27 @@ const handleFileSelect = (value: any) => {
   fromData.file = `${title.replaceAll(invalidFileNameRegex, "")}.${getFileExt()}`;
 };
 
+/**
+ * 上方来源字段（标题/简介/UP主/音乐名/原唱）变化时，按当前选中的格式
+ * 重新生成下方的内嵌标题/作者/文件名——否则必须重选一次右侧下拉框才会刷新。
+ * infoRecord 在 onMounted 中初始化，空格式不参与生成。
+ */
+function refreshDerivedFields() {
+  const maps = infoMaps.value;
+  if (infoRecord.title) {
+    fromData.title = applyMetadataFormat(infoRecord.title, maps);
+  }
+  if (infoRecord.author) {
+    fromData.author = applyMetadataFormat(infoRecord.author, maps);
+  }
+  if (infoRecord.file) {
+    const name = applyMetadataFormat(infoRecord.file, maps);
+    fromData.file = `${name.replaceAll(invalidFileNameRegex, "")}.${getFileExt()}`;
+  }
+}
+
+watch(infoMaps, refreshDerivedFields);
+
 const applyBatchTitleOverride = () => {
   const customTitle = (
     fromData.videoData as EpisodeVideoData | undefined
