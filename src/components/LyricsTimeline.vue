@@ -903,19 +903,16 @@ watch([selectedId, workingLines, () => props.wordLines, durationMs], () =>
   nextTick(syncWordPlayheadDom),
 );
 
-function applyShiftAll() {
-  const raw = shiftInput.value.trim();
-  const sec = Number(raw);
-  if (!raw || !Number.isFinite(sec) || sec === 0) {
-    Message.warning("请输入偏移秒数，如 0.5 或 -0.3");
-    return;
-  }
+/**
+ * 整体偏移统一入口：钳制到歌曲范围后整表平移，成功应用返回 true。
+ * 快捷按钮与自定义输入共用此逻辑，保证边界钳制/提示完全一致。
+ */
+function applyShiftMs(requested: number): boolean {
   const lines = workingLines.value;
-  if (!lines.length) return;
+  if (!lines.length) return false;
 
   // 溢出检查：整体平移必须让整表留在 [0, 歌曲结束] 内。
   // 钳制的是「统一 delta」而不是逐行 Math.max——逐行钳制会让出界行堆叠在 0、破坏行距。
-  const requested = Math.round(sec * 1000);
   const minDelta = -lines[0][0]; // 首句最早对齐 00:00（表有序 → 全表 ≥0）
   // 末句上界地板为 0：歌词已超出视频时长时（在线整首歌词 vs 短视频/片段），
   // 不地板的 maxDelta 为负——Math.min 会把正向请求钳成负 delta（info 显示
@@ -931,15 +928,32 @@ function applyShiftAll() {
   if (deltaMs !== requested) {
     if (deltaMs === 0) {
       Message.warning("已到达歌曲边界，无法继续偏移");
-      return;
+      return false;
     }
     Message.info(`偏移超出歌曲范围，已调整为 ${(deltaMs / 1000).toFixed(3)} 秒`);
   }
 
   workingLines.value = lines.map(([t, s]): [number, string] => [t + deltaMs, s]);
-  shiftInput.value = "";
   // 整体位移由父级从表上逐行推导写回逐字歌词（syncEnhancedLrcFromTimeline）
   emitCommit();
+  return true;
+}
+
+function applyShiftAll() {
+  const raw = shiftInput.value.trim();
+  const sec = Number(raw);
+  if (!raw || !Number.isFinite(sec) || sec === 0) {
+    Message.warning("请输入偏移秒数，如 0.5 或 -0.3");
+    return;
+  }
+  if (applyShiftMs(Math.round(sec * 1000))) {
+    shiftInput.value = "";
+  }
+}
+
+/** 快捷整体偏移（±1s）：点击即生效，保留自定义输入框内容 */
+function quickShift(deltaMs: number) {
+  applyShiftMs(deltaMs);
 }
 
 /** 播放头 rAF 循环：仅播放中运行；每帧只直写 transform/文本 + 条件性 activeIndex */
@@ -1123,6 +1137,13 @@ onUnmounted(() => {
         @keyup.enter="applyShiftAll"
       />
       <UiButton size="small" @click="applyShiftAll">应用</UiButton>
+      <UiButton size="small" title="整表向前移动 1 秒（点击即生效）" @click="quickShift(-1000)">
+        −1s
+      </UiButton>
+      <UiButton size="small" title="整表向后移动 1 秒（点击即生效）" @click="quickShift(1000)">
+        +1s
+      </UiButton>
+      <span class="lt-divider"></span>
       <UiButton
         size="small"
         :disabled="selectedId === null"
