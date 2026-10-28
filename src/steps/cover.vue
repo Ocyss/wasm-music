@@ -64,49 +64,139 @@ function next() {
   emits("next");
 }
 
-const onChange = (v: (string | number | boolean)[]) => {
-  const val = v.pop();
-  if (val) {
-    fromData.coverUrl = val.toString();
-    cover.value = [val.toString()];
-
-    coverRecord.label = covers.find((item) => item.url === val.toString())?.label;
-  } else {
-    fromData.coverUrl = null;
-    cover.value = [];
-    coverRecord.label = undefined;
-  }
-};
+function selectCover(url: string | undefined) {
+  if (!url) return;
+  fromData.coverUrl = url;
+  cover.value = [url];
+  coverRecord.label = covers.find((item) => item.url === url)?.label;
+}
 </script>
 
 <template>
-  <a-form auto-label-width :model="{}">
-    <a-checkbox-group :model-value="cover" @change="onChange">
-      <template v-for="item in covers" :key="item.label">
-        <a-checkbox :value="item.url">
-          <template #checkbox="{ checked }">
-            <a-space
-              align="start"
-              class="custom-checkbox-card"
-              :class="{ 'custom-checkbox-card-checked': checked }"
-            >
-              <div className="custom-checkbox-card-mask">
-                <div className="custom-checkbox-card-mask-dot" />
-              </div>
-              <div>
-                <div className="custom-checkbox-card-title">
-                  {{ item.label }}
-                </div>
-                <a-image width="80" :src="item.url" :preview="false" />
-              </div>
-            </a-space>
-          </template>
-        </a-checkbox>
-      </template>
-    </a-checkbox-group>
+  <form @submit.prevent>
+    <div class="cover-list">
+      <div
+        v-for="item in covers"
+        :key="item.label"
+        class="cover-item"
+        :class="{ 'cover-item-checked': cover.includes(item.url || '') }"
+        @click="selectCover(item.url)"
+      >
+        <div class="cover-checkbox">
+          <div class="cover-checkbox-dot" v-if="cover.includes(item.url || '')" />
+        </div>
+        <div class="cover-content">
+          <div class="cover-title">
+            {{ item.label }}
+          </div>
+          <img class="cover-image" :src="item.url" />
+        </div>
+      </div>
+    </div>
 
     <Btn @next="next" @prev="$emit('prev')" />
-  </a-form>
+  </form>
 </template>
 
-<style scoped></style>
+<style scoped>
+.cover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+}
+
+.cover-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid #e3e5e7;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.cover-item:hover {
+  border-color: #00aeec;
+  background: #f5f5f5;
+}
+
+.cover-item-checked {
+  border-color: #00aeec;
+  background: #e6f7ff;
+}
+
+.cover-checkbox {
+  width: 18px;
+  height: 18px;
+  border: 2px solid #c9ccd0;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 2px;
+  transition: all 0.2s ease;
+}
+
+.cover-item-checked .cover-checkbox {
+  background: #00aeec;
+  border-color: #00aeec;
+}
+
+.cover-checkbox-dot {
+  width: 10px;
+  height: 10px;
+  background: #fff;
+  border-radius: 2px;
+}
+
+.cover-content {
+  flex: 1;
+}
+
+.cover-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: #18191c;
+  margin-bottom: 8px;
+}
+
+.cover-image {
+  width: 100px;
+  height: auto;
+  border-radius: 6px;
+  object-fit: cover;
+}
+</style>
+
+<style>
+/* 深色模式 */
+body[arco-theme="dark"] .cover-item,
+body[data-theme="dark"] .cover-item {
+  border-color: #444;
+  background: #2a2a2a;
+}
+
+body[arco-theme="dark"] .cover-item:hover,
+body[data-theme="dark"] .cover-item:hover {
+  background: #3a3a3a;
+}
+
+body[arco-theme="dark"] .cover-item-checked,
+body[data-theme="dark"] .cover-item-checked {
+  background: #173344;
+  border-color: #00aeec;
+}
+
+body[arco-theme="dark"] .cover-checkbox,
+body[data-theme="dark"] .cover-checkbox {
+  border-color: #555;
+}
+
+body[arco-theme="dark"] .cover-title,
+body[data-theme="dark"] .cover-title {
+  color: #e0e0e0;
+}
+</style>

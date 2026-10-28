@@ -1,7 +1,7 @@
 {
   "name": "wasm-music",
   "displayName": "Wasm🎶音乐姬",
-  "version": "0.3.1",
+  "version": "0.3.3",
   "private": true,
   "description": "仅帮助用户从视频页下载音乐(封面,Tags,歌词,字幕 写入支持)的油猴脚本",
   "author": "Ocyss <git@ocyss.icu> (https://github.com/Ocyss)",
@@ -26,8 +26,7 @@
     "vue": "^3.5.26"
   },
   "devDependencies": {
-    "@arco-design/web-vue": "^2.55.3",
-    "@arco-plugins/vite-vue": "^1.4.5",
+    "@tailwindcss/vite": "^4.3.3",
     "@types/diff": "^6.0.0",
     "@types/file-saver": "^2.0.7",
     "@types/node": "^20.14.2",
@@ -36,6 +35,7 @@
     "oxfmt": "^0.27.0",
     "oxlint": "^1.42.0",
     "oxlint-tsgolint": "^0.11.2",
+    "tailwindcss": "^4.3.3",
     "typescript": "^5.4.5",
     "unplugin-auto-import": "^0.17.6",
     "unplugin-vue-components": "^0.27.0",

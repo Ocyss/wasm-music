@@ -4,19 +4,55 @@ import { GM_getResourceURL, GM_registerMenuCommand, unsafeWindow } from "$";
 import { createApp } from "vue";
 
 import App from "@/App.vue";
+import FloatingEntry from "@/components/FloatingEntry.vue";
+import TaskCenter from "@/components/TaskCenter.vue";
 import { defaultData } from "@/data";
 import { configureEpisodeAppLauncher, openMusicApp } from "@/episode";
-import { initFloatingEntry } from "@/floatingEntry";
-import { initTaskCenterUI, updateTaskCenterRuntime } from "@/taskCenter";
+import { closeTaskCenterPanel, updateTaskCenterRuntime } from "@/taskCenter";
 import { drop } from "@/utils/drop";
 import { preflightFFmpegEnvironment } from "@/utils/ffmpeg";
 import { logger } from "@/utils/logger";
 
 import elmGetter from "./utils/elmGetter";
 
+/** 检测页面是否处于深色模式 */
+function detectDarkMode(): boolean {
+  const html = document.documentElement;
+  return (
+    html.classList.contains("dark") ||
+    html.classList.contains("night-mode") ||
+    html.getAttribute("data-theme") === "dark" ||
+    html.getAttribute("data-dark-mode") === "true"
+  );
+}
+
+/** 同步深色模式到 body 和 html 的 arco-theme */
+function syncDarkMode() {
+  const theme = detectDarkMode() ? "dark" : "light";
+  document.documentElement.setAttribute("arco-theme", theme);
+  if (document.body) {
+    document.body.setAttribute("arco-theme", theme);
+  }
+}
+
+// 监听页面 class 变化
+const darkModeObserver = new MutationObserver(syncDarkMode);
+darkModeObserver.observe(document.documentElement, {
+  attributes: true,
+  attributeFilter: ["class", "data-theme", "data-dark-mode"],
+});
+
+// 初始同步（DOM 就绪后）
+if (document.body) {
+  syncDarkMode();
+} else {
+  document.addEventListener("DOMContentLoaded", syncDarkMode);
+}
+
 GM_getResourceURL("wasm_music_backend_bg");
 
 configureEpisodeAppLauncher(() => {
+  closeTaskCenterPanel();
   const el = document.createElement("div");
   el.id = "bilibili-music-vue";
   document.body.appendChild(el);
@@ -27,8 +63,20 @@ configureEpisodeAppLauncher(() => {
 
 const main = () => void openMusicApp();
 
-initFloatingEntry(main);
-initTaskCenterUI();
+// 挂载悬浮入口 Vue 组件
+const floatingEntryEl = document.createElement("div");
+floatingEntryEl.id = "bilibili-music-floating-entry";
+document.documentElement.appendChild(floatingEntryEl);
+const floatingEntryApp = createApp(FloatingEntry, { onOpen: main });
+floatingEntryApp.mount(floatingEntryEl);
+
+// 挂载任务中心 Vue 组件
+const taskCenterEl = document.createElement("div");
+taskCenterEl.id = "bilibili-music-task-center";
+(document.body || document.documentElement).appendChild(taskCenterEl);
+const taskCenterApp = createApp(TaskCenter);
+taskCenterApp.mount(taskCenterEl);
+
 const ffmpegPreflight = preflightFFmpegEnvironment();
 updateTaskCenterRuntime({
   ffmpegStatus: ffmpegPreflight.supported ? "ready" : "error",
@@ -45,7 +93,7 @@ elmGetter.each(".tag-panel .tag .bgm-tag", (elm) => {
     event.preventDefault();
     main();
   };
-  logger.info({ msg: "音乐姬注入成功!", elm, download });
+  logger.info("[初始化] 音乐姬注入成功");
 
   elm.appendChild(download);
   return true;
@@ -57,7 +105,7 @@ const initFileOpen = () => {
   }
 
   const file = document.createElement("div");
-  logger.debug("开始初始化 File 拖选框", file);
+  // File 拖选框初始化日志已禁用
   file.id = "bilibili-music-file";
   file.style.cssText = `
     position: fixed;

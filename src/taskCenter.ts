@@ -1,10 +1,71 @@
-import { GM_getValue, GM_setValue } from "$";
+import { unsafeWindow } from "$";
 
 import { clone } from "@/utils/deepmerge";
 import { logger } from "@/utils/logger";
 
-const STORAGE_KEY = "wasm_music_download_tasks_v1";
 const SCHEMA_VERSION = 1;
+
+// 为每个标签页生成唯一标识
+// 使用 sessionStorage 持久化，确保刷新后保持不变
+// 关闭标签页时，浏览器会自动清除 sessionStorage
+const TAB_ID = (() => {
+  const STORAGE_KEY_TAB_ID = "wasm_music_tab_id";
+
+  // 获取页面的 sessionStorage（Tampermonkey 沙箱环境需要使用 unsafeWindow）
+  const getPageSessionStorage = (): Storage | null => {
+    try {
+      if (typeof unsafeWindow !== "undefined" && unsafeWindow.sessionStorage) {
+        return unsafeWindow.sessionStorage;
+      }
+    } catch {
+      // unsafeWindow 不可用
+    }
+    try {
+      if (typeof sessionStorage !== "undefined") {
+        return sessionStorage;
+      }
+    } catch {
+      // sessionStorage 不可用
+    }
+    return null;
+  };
+
+  const pageSessionStorage = getPageSessionStorage();
+
+  // 尝试从 sessionStorage 恢复
+  try {
+    if (pageSessionStorage) {
+      const existing = pageSessionStorage.getItem(STORAGE_KEY_TAB_ID);
+      if (existing) {
+        return existing;
+      }
+    }
+  } catch {
+    // 读取失败，忽略
+  }
+
+  // 生成新的 ID
+  let newId: string;
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    newId = crypto.randomUUID();
+  } else {
+    newId = `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  }
+
+  // 存储到 sessionStorage
+  try {
+    if (pageSessionStorage) {
+      pageSessionStorage.setItem(STORAGE_KEY_TAB_ID, newId);
+    }
+  } catch {
+    // 写入失败，忽略
+  }
+
+  return newId;
+})();
+
+// 每个标签页的任务存储在独立的 sessionStorage key 中
+const STORAGE_KEY = `wasm_music_download_tasks_${TAB_ID}`;
 
 export type DownloadTaskStatus =
   | "queued"
@@ -102,6 +163,25 @@ function formatError(reason: unknown) {
   }
 }
 
+// 获取 sessionStorage 的辅助函数
+const getSessionStorage = (): Storage | null => {
+  try {
+    if (typeof unsafeWindow !== "undefined" && unsafeWindow.sessionStorage) {
+      return unsafeWindow.sessionStorage;
+    }
+  } catch {
+    // unsafeWindow 不可用
+  }
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      return sessionStorage;
+    }
+  } catch {
+    // sessionStorage 不可用
+  }
+  return null;
+};
+
 function normalizeStoredState(value: unknown): DownloadTaskState {
   if (!value || typeof value !== "object") {
     return emptyState();
@@ -112,6 +192,8 @@ function normalizeStoredState(value: unknown): DownloadTaskState {
   }
   const now = Date.now();
   let interrupted = false;
+
+  // 不过滤任务，直接使用（因为每个标签页有独立的 storage key）
   const tasks = raw.tasks
     .filter((task): task is DownloadTaskItem => Boolean(task?.id && task?.bvid))
     .map((task) => {
@@ -124,6 +206,7 @@ function normalizeStoredState(value: unknown): DownloadTaskState {
         progress: normalizeProgress(task.progress),
       };
     });
+
   return {
     schemaVersion: SCHEMA_VERSION,
     batchId: raw.batchId || null,
@@ -141,7 +224,22 @@ function normalizeStoredState(value: unknown): DownloadTaskState {
   };
 }
 
-let state = normalizeStoredState(GM_getValue<DownloadTaskState | null>(STORAGE_KEY, null));
+// 从 sessionStorage 读取初始状态
+let state = normalizeStoredState(
+  (() => {
+    try {
+      const storage = getSessionStorage();
+      if (storage) {
+        const raw = storage.getItem(STORAGE_KEY);
+        return raw ? JSON.parse(raw) : null;
+      }
+    } catch {
+      // 读取失败，忽略
+    }
+    return null;
+  })(),
+);
+
 let runtime: TaskCenterRuntime = {
   ffmpegStatus: "idle",
   ffmpegMessage: "尚未检查 FFmpeg 运行环境",
@@ -165,7 +263,10 @@ function persist(immediate = false) {
   const write = () => {
     persistTimer = null;
     try {
-      GM_setValue(STORAGE_KEY, clone(state));
+      const storage = getSessionStorage();
+      if (storage) {
+        storage.setItem(STORAGE_KEY, JSON.stringify(clone(state)));
+      }
     } catch (error) {
       logger.warn("保存下载任务状态失败", error);
     }
@@ -192,8 +293,17 @@ export function subscribeTaskCenter(listener: () => void) {
   return () => listeners.delete(listener);
 }
 
+/** 派发事件关闭 TaskCenter 面板（供主窗口打开时调用） */
+export function closeTaskCenterPanel() {
+  window.dispatchEvent(new CustomEvent("wasm-music-close-task-panel"));
+}
+
 export function configureTaskCenterActions(nextActions: Partial<TaskCenterActions>) {
   actions = { ...actions, ...nextActions };
+}
+
+export function getTaskCenterActions() {
+  return actions;
 }
 
 export function getTaskCenterState() {
@@ -362,181 +472,4 @@ export function clearFinishedDownloadTasks() {
     state = emptyState();
   }
   notify(true);
-}
-
-function statusLabel(status: DownloadTaskStatus) {
-  return {
-    queued: "等待",
-    running: "处理中",
-    paused: "暂停",
-    success: "成功",
-    failed: "失败",
-    cancelled: "取消",
-  }[status];
-}
-
-function createButton(label: string, className: string, onClick: () => void) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = className;
-  button.textContent = label;
-  button.addEventListener("click", onClick);
-  return button;
-}
-
-let taskUiRoot: HTMLElement | null = null;
-let panelOpen = false;
-
-export function initTaskCenterUI() {
-  if (typeof document === "undefined" || taskUiRoot?.isConnected || window.self !== window.top) {
-    return;
-  }
-
-  const root = document.createElement("div");
-  root.id = "wasm-music-task-center";
-  root.dataset.testid = "wasm-music-task-center";
-  (document.body || document.documentElement).appendChild(root);
-  if (!document.body) {
-    document.addEventListener(
-      "DOMContentLoaded",
-      () => {
-        if (root.isConnected && document.body) document.body.appendChild(root);
-      },
-      { once: true },
-    );
-  }
-  taskUiRoot = root;
-
-  const render = () => {
-    if (!taskUiRoot?.isConnected) return;
-    const snapshot = getTaskCenterState();
-    const runtimeSnapshot = getTaskCenterRuntime();
-    taskUiRoot.replaceChildren();
-    if (snapshot.tasks.length === 0) return;
-
-    const fab = createButton("任务", "wasm-music-task-fab", () => {
-      panelOpen = !panelOpen;
-      render();
-    });
-    fab.dataset.testid = "wasm-music-task-fab";
-    const unfinished = snapshot.tasks.filter((task) =>
-      ["queued", "running", "paused"].includes(task.status),
-    ).length;
-    const failed = snapshot.tasks.filter((task) => task.status === "failed").length;
-    const badge = document.createElement("span");
-    badge.className = failed > 0 ? "wasm-music-task-badge is-error" : "wasm-music-task-badge";
-    badge.textContent = String(failed || unfinished || snapshot.tasks.length);
-    fab.appendChild(badge);
-    taskUiRoot.appendChild(fab);
-
-    if (!panelOpen) return;
-    const panel = document.createElement("section");
-    panel.className = "wasm-music-task-panel";
-    panel.dataset.testid = "wasm-music-task-panel";
-
-    const header = document.createElement("header");
-    header.className = "wasm-music-task-header";
-    const headingWrap = document.createElement("div");
-    const heading = document.createElement("strong");
-    heading.textContent = snapshot.title;
-    const totals = document.createElement("small");
-    const successCount = snapshot.tasks.filter((task) => task.status === "success").length;
-    const failedCount = snapshot.tasks.filter((task) => task.status === "failed").length;
-    totals.textContent = `成功 ${successCount} · 失败 ${failedCount} · 共 ${snapshot.tasks.length}`;
-    headingWrap.append(heading, totals);
-    const close = createButton("×", "wasm-music-task-close", () => {
-      panelOpen = false;
-      render();
-    });
-    close.setAttribute("aria-label", "收起任务中心");
-    header.append(headingWrap, close);
-
-    const overall = document.createElement("div");
-    overall.className = "wasm-music-task-overall";
-    const terminal = snapshot.tasks.filter((task) =>
-      ["success", "failed", "cancelled"].includes(task.status),
-    ).length;
-    const overallBar = document.createElement("span");
-    overallBar.style.width = `${snapshot.tasks.length ? (terminal / snapshot.tasks.length) * 100 : 0}%`;
-    overall.appendChild(overallBar);
-
-    const diagnostics = document.createElement("div");
-    diagnostics.className = `wasm-music-task-diagnostics is-${runtimeSnapshot.ffmpegStatus}`;
-    diagnostics.textContent = `FFmpeg：${runtimeSnapshot.ffmpegMessage}`;
-
-    const controls = document.createElement("div");
-    controls.className = "wasm-music-task-controls";
-    const active = snapshot.tasks.some((task) => task.status === "running");
-    const pending = snapshot.tasks.some((task) => ["queued", "paused"].includes(task.status));
-    if (pending && !snapshot.paused) {
-      const pause = createButton("当前项完成后暂停", "wasm-music-task-btn", actions.pause);
-      pause.dataset.testid = "wasm-music-task-pause";
-      controls.appendChild(pause);
-    }
-    if (snapshot.paused && pending) {
-      const resume = createButton("继续队列", "wasm-music-task-btn is-primary", () => {
-        const hasInterrupted =
-          !actions.hasLiveSession() &&
-          !active &&
-          snapshot.tasks.some((task) => task.status === "paused");
-        if (hasInterrupted) actions.resumeInterrupted();
-        else actions.resume();
-      });
-      resume.dataset.testid = "wasm-music-task-resume";
-      controls.appendChild(resume);
-    }
-    if (!active && !pending && snapshot.tasks.some((task) => task.status === "failed")) {
-      const retry = createButton(
-        "重试失败项",
-        "wasm-music-task-btn is-primary",
-        actions.retryFailed,
-      );
-      retry.dataset.testid = "wasm-music-task-retry";
-      controls.appendChild(retry);
-    }
-    if (active || pending) {
-      const cancel = createButton("取消任务", "wasm-music-task-btn is-danger", actions.cancel);
-      cancel.dataset.testid = "wasm-music-task-cancel";
-      controls.appendChild(cancel);
-    }
-    if (!active && !pending) {
-      controls.appendChild(
-        createButton("清除记录", "wasm-music-task-btn", clearFinishedDownloadTasks),
-      );
-    }
-
-    const list = document.createElement("div");
-    list.className = "wasm-music-task-list";
-    snapshot.tasks.forEach((task, index) => {
-      const row = document.createElement("article");
-      row.className = `wasm-music-task-row is-${task.status}`;
-      row.dataset.taskId = task.id;
-      const top = document.createElement("div");
-      top.className = "wasm-music-task-row-top";
-      const label = document.createElement("span");
-      label.className = "wasm-music-task-label";
-      label.textContent = `${index + 1}. ${task.label}`;
-      label.title = `${task.bvid} · P${task.page}`;
-      const status = document.createElement("span");
-      status.className = "wasm-music-task-status";
-      status.textContent = statusLabel(task.status);
-      top.append(label, status);
-      const stage = document.createElement("div");
-      stage.className = "wasm-music-task-stage";
-      stage.textContent = task.error || task.stage;
-      const progress = document.createElement("div");
-      progress.className = "wasm-music-task-progress";
-      const progressBar = document.createElement("span");
-      progressBar.style.width = `${task.progress ?? 0}%`;
-      progress.appendChild(progressBar);
-      row.append(top, stage, progress);
-      list.appendChild(row);
-    });
-
-    panel.append(header, overall, diagnostics, controls, list);
-    taskUiRoot.appendChild(panel);
-  };
-
-  subscribeTaskCenter(render);
-  render();
 }

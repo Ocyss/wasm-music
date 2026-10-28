@@ -2,10 +2,9 @@ import fs from "fs";
 import path from "path";
 import process from "process";
 
-import { vitePluginForArco } from "@arco-plugins/vite-vue";
+import tailwindcss from "@tailwindcss/vite";
 import vue from "@vitejs/plugin-vue";
 import AutoImport from "unplugin-auto-import/vite";
-import { ArcoResolver } from "unplugin-vue-components/resolvers";
 import Components from "unplugin-vue-components/vite";
 import { defineConfig } from "vite";
 import monkey, { cdn, util } from "vite-plugin-monkey";
@@ -18,23 +17,17 @@ const rootDir = process.cwd();
 export default defineConfig({
   plugins: [
     vue(),
-    vitePluginForArco({
-      style: "css",
-    }),
+    tailwindcss(),
     AutoImport({
       dts: true,
       imports: ["vue"],
-      resolvers: [ArcoResolver()],
     }),
     Components({
       dts: true,
       dirs: ["src/steps", "src/components"],
-      include: /.vue$/,
-      resolvers: [
-        ArcoResolver({
-          sideEffect: false,
-        }),
-      ],
+      // 不要自定义 include：自定义值会替换插件默认的
+      // [ /\.vue$/, /\.vue\?vue/, /\.vue\?v=/ ]，导致生产构建中带查询串的
+      // TS SFC 子请求（Foo.vue?vue&type=script&lang.ts）匹配失败、组件注入失效
     }),
     {
       name: "replace-url",
@@ -103,15 +96,6 @@ export default defineConfig({
           vue: cdn
             .jsdelivr("Vue", "dist/vue.global.prod.js")
             .concat(util.dataUrl(";window.Vue=Vue;")),
-          "@arco-design/web-vue": cdn.jsdelivr("ArcoVue", "dist/arco-vue.min.js"),
-          // "@ffmpeg/ffmpeg": cdn.jsdelivr(
-          //   "@ffmpeg/ffmpeg",
-          //   "dist/umd/ffmpeg.js"
-          // ),
-          // "@ffmpeg/util": cdn.jsdelivr(
-          //   "@ffmpeg/util",
-          //   "dist/umd/index.js"
-          // ),
         },
       },
       server: {
