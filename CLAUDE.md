@@ -186,6 +186,7 @@ Key `userConfig` fields:
 
 - `src/components/FloatingEntry.vue` — 悬浮入口按钮，仅在 `/video/` 和 `/list/` 路径下显示
 - 作为独立 Vue 应用挂载到 `#bilibili-music-floating-entry`（`document.documentElement`）
+- **播放器全屏时隐藏**：`isScreenFullscreen()` 同时看原生全屏（`fullscreenElement`/`webkitFullscreenElement`）、新版 bpx 播放器 `.bpx-player-container[data-screen='web'|'full']` 与网页全屏按钮激活态、老版 `#bilibili-player.mode-webfullscreen/mode-fullscreen`。宽屏（`wide`）不算全屏。状态变化由 `fullscreenchange` / `webkitfullscreenchange` 事件 + 一个 `MutationObserver`（`class`、`data-screen`）触发，观察器回调走 150ms 定时器合并（页面 DOM 变动极频繁，避免每次变动都全文档查询）。
 
 ### 深色模式同步
 

@@ -13,8 +13,47 @@ const props = withDefaults(
 const visible = ref(false);
 const isSupportedRoute = () => /^\/(?:video|list)\//i.test(location.pathname);
 
+/** 播放器网页全屏 / 全屏播放时命中的选择器（宽屏 wide 不隐藏） */
+const PLAYER_FULLSCREEN_SELECTOR = [
+  // 新版 bpx 播放器：data-screen 标记当前屏幕模式
+  ".bpx-player-container[data-screen='web']",
+  ".bpx-player-container[data-screen='full']",
+  // 网页全屏按钮的激活态（部分版本不改 data-screen）
+  ".bpx-player-ctrl-btn.bpx-player-ctrl-web.bpx-state-active",
+  // 老版播放器
+  "#bilibili-player.mode-webfullscreen",
+  "#bilibili-player.mode-webscreen",
+  "#bilibili-player.mode-fullscreen",
+  ".bilibili-player.mode-webfullscreen",
+  ".bilibili-player.mode-webscreen",
+  ".bilibili-player.mode-fullscreen",
+].join(",");
+
+/** 老版播放器网页全屏会挂到 html/body 上的类名 */
+const PAGE_FULLSCREEN_CLASSES = ["bpx-player-web-fullscreen", "bilibili-player-web-fullscreen"];
+
+function isScreenFullscreen() {
+  const doc = document as Document & { webkitFullscreenElement?: Element | null };
+  if (document.fullscreenElement || doc.webkitFullscreenElement) return true;
+  if (document.querySelector(PLAYER_FULLSCREEN_SELECTOR)) return true;
+  return PAGE_FULLSCREEN_CLASSES.some(
+    (cls) =>
+      document.documentElement.classList.contains(cls) || document.body?.classList.contains(cls),
+  );
+}
+
 function checkRoute() {
-  visible.value = isSupportedRoute();
+  visible.value = isSupportedRoute() && !isScreenFullscreen();
+}
+
+/** DOM 变动频繁，合并成低频检查，避免每帧全文档查询 */
+let checkTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleCheck() {
+  if (checkTimer !== null) return;
+  checkTimer = setTimeout(() => {
+    checkTimer = null;
+    checkRoute();
+  }, 150);
 }
 
 function handleClick(event: MouseEvent) {
@@ -23,15 +62,34 @@ function handleClick(event: MouseEvent) {
   props.onOpen();
 }
 
+let observer: MutationObserver | null = null;
+
 onMounted(() => {
   checkRoute();
   window.addEventListener("popstate", checkRoute);
   window.addEventListener("hashchange", checkRoute);
+  document.addEventListener("fullscreenchange", checkRoute);
+  document.addEventListener("webkitfullscreenchange", checkRoute);
+  observer = new MutationObserver(scheduleCheck);
+  observer.observe(document.documentElement, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ["class", "data-screen"],
+  });
 });
 
 onUnmounted(() => {
   window.removeEventListener("popstate", checkRoute);
   window.removeEventListener("hashchange", checkRoute);
+  document.removeEventListener("fullscreenchange", checkRoute);
+  document.removeEventListener("webkitfullscreenchange", checkRoute);
+  observer?.disconnect();
+  observer = null;
+  if (checkTimer !== null) {
+    clearTimeout(checkTimer);
+    checkTimer = null;
+  }
 });
 </script>
 
